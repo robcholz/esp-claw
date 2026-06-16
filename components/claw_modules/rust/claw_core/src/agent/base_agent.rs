@@ -1,22 +1,19 @@
 //! Layer 2 base agent: drives a multi-iteration task, one iteration per `tick`.
 //!
 //! Split of responsibilities:
-//! - [`BaseAgent::new`] takes the agent's owned LLM client, the shared memory
-//!   task pool singleton, and a [`BaseAgentConfig`] that controls conversation
-//!   identity and persistence. The agent builds its [`ConversationMemory`]
-//!   internally.
-//! - [`BaseAgent::run`] is pure setup for one task: it injects the per-task
-//!   context (system prompt, tools, skills), appends the user's goal to memory,
-//!   and resets iteration state. No iteration runs here.
-//! - The driver (orchestrator) then pumps [`BaseAgent::tick`] until it returns a
-//!   terminal [`BaseAgentState`]. Each `tick` performs exactly one
-//!   [`IterationLoop`] round-trip, so the driver can interleave new commands and
-//!   other agents between ticks (cooperative scheduling).
+//! - [`BaseAgent::builder`] starts construction; [`BaseAgentBuilder`] collects
+//!   optional tools and skills and [`build`](BaseAgentBuilder::build)s the agent.
+//!   This keeps the *build* phase separate from the *run* phase.
+//! - [`BaseAgent::run`] is pure setup for one task: it injects the system prompt
+//!   and appends the user's goal to memory. No iteration runs here.
+//! - The driver pumps [`BaseAgent::tick`] until it returns a terminal
+//!   [`BaseAgentState`]. Each `tick` performs exactly one [`IterationLoop`]
+//!   round-trip, so the driver can interleave new commands and other agents
+//!   between ticks (cooperative scheduling).
 //!
-//! The agent **owns** its LLM client, interrupt flag, conversation memory, and
-//! the per-task context set by `run` (system prompt, tools, skills), so it
-//! carries no lifetime parameter and can be stored and driven over time. Only the
-//! goal in [`RunParams`] is borrowed, just for seeding.
+//! The agent **owns** its LLM client, interrupt flag, conversation memory, tools,
+//! skills, and the per-task system prompt set by `run`. Only the goal in
+//! [`RunParams`] is borrowed, just for seeding.
 //!
 //! Outbound results ride on the value [`tick`](BaseAgent::tick) returns — one
 //! user-facing output per tick. Internal tool-round messages are *context*, not
@@ -26,17 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use claw_api::ClawApi;
-use claw_interfaces::ClawFs;
-use claw_memory::{
-    Compactor, ConversationConfig, ConversationDeps, ConversationMemory, GroupGuard, MemoryTaskPool,
-};
+use claw_memory::{ConversationMemory, GroupGuard};
 
 use crate::iteration_loop::{
     ChatMessages, CompletedKind, InterruptionControl, IterationId, IterationLoop,
-    IterationLoopError, IterationOutcome, IterationStep, IterationTools, PreemptedOutcome,
-    SystemPrompt,
+    IterationLoopError, IterationOutcome, IterationStep, PreemptedOutcome, SystemPrompt,
 };
-use crate::skills::Skills;
+use crate::skills::{SkillError, SkillGroup, SkillId, SkillSet};
+use crate::tools::ToolSet;
 
 crate::define_prefixed_id!(AgentId, "agent-", "agent");
 
@@ -58,8 +52,23 @@ pub enum BaseAgentState {
     Interrupted,
     /// Terminal: the task finished with this final answer.
     Completed(String),
-    /// Terminal: the task failed; carries the iteration cause.
-    Failed(IterationLoopError),
+    /// Terminal: the task failed; carries the cause.
+    Failed(AgentRunError),
+}
+
+/// Cause of a terminal [`BaseAgentState::Failed`].
+///
+/// Wraps the lower-level errors a tick can hit: a failed LLM/tool iteration, or
+/// a failure assembling the loaded skills' context before the iteration runs.
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum AgentRunError {
+    /// The LLM/tool iteration itself failed.
+    #[error(transparent)]
+    Iteration(#[from] IterationLoopError),
+    /// Assembling the skill context failed (e.g. a loaded skill's document could
+    /// not be read).
+    #[error(transparent)]
+    Skill(#[from] SkillError),
 }
 
 /// Internal lifecycle, kept separate from the rich [`BaseAgentState`] so it stays
@@ -114,95 +123,133 @@ impl InterruptionControl for AgentInterruption {
 /// [`BaseAgentState::Failed`] from a `tick`.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum AgentError {
+    /// [`run`](BaseAgent::run) was called while the previous task is still
+    /// running (it has not reached a terminal [`BaseAgentState`]).
     #[error("run() called while a task is still in progress")]
     Busy,
 }
 
-/// Configuration for a [`BaseAgent`]'s conversation memory.
-pub struct BaseAgentConfig {
-    /// Agent identity, used as the key for the conversation transcript files.
-    pub agent_id: AgentId,
-    /// Base directory for per-conversation files.
-    pub memory_dir: String,
-    /// Filesystem backend for persisting the conversation transcript.
-    pub fs: Arc<dyn ClawFs>,
-    /// Compactor for background conversation summarization.
-    pub compactor: Arc<dyn Compactor>,
-}
-
 /// Per-task input for [`BaseAgent::run`].
 ///
-/// The owned fields are moved into the agent (used across the task's ticks); the
-/// goal is borrowed only for the duration of `run` (copied into the working
-/// context). Per-task memories will live here.
+/// The agent's identity (its system prompt) is agent-level config, set once via
+/// [`BaseAgentBuilder::with_system_prompt`]; only the goal varies per task.
 pub struct RunParams<'a> {
     /// The task goal / initial user prompt.
     pub goal: &'a str,
-    /// System prompt / instructions for the task.
-    pub system_prompt: String,
-    /// Tools available for the task, if any.
-    pub tools: Option<Arc<dyn IterationTools>>,
-    /// Skill context provider, if any.
-    pub skills: Option<Arc<dyn Skills>>,
 }
 
 /// A base agent that runs one task at a time as a sequence of iterations.
+///
+/// Lifecycle, in three phases:
+/// 1. **Build** once via [`BaseAgent::builder`] — set the system prompt, tools,
+///    and skills, then [`build`](BaseAgentBuilder::build). The built agent is
+///    long-lived and reused across tasks; its conversation memory accumulates.
+/// 2. **Run** a task with [`run`](BaseAgent::run) — seeds the goal, no iteration
+///    happens yet.
+/// 3. **Pump** [`tick`](BaseAgent::tick) until it returns a terminal
+///    [`BaseAgentState`] ([`Completed`](BaseAgentState::Completed) /
+///    [`Failed`](BaseAgentState::Failed)); `Working`/`Interrupted` mean keep going.
+///
+/// # Examples
+///
+/// ```ignore
+/// let mut agent = BaseAgent::builder(llm, memory)
+///     .with_system_prompt("You are a helpful assistant.")
+///     .with_tools(tools)
+///     .build();
+///
+/// agent.run(RunParams { goal: "summarize today's news" })?;
+/// let answer = loop {
+///     match agent.tick() {
+///         BaseAgentState::Completed(text) => break text,
+///         BaseAgentState::Failed(error) => return Err(error.into()),
+///         // Working / Interrupted: an internal tool round or a preemption —
+///         // keep pumping until terminal.
+///         _ => continue,
+///     }
+/// };
+/// ```
 pub struct BaseAgent {
-    // --- owned capabilities, fixed at construction ---
     llm: ClawApi,
     interruption: AgentInterruption,
     memory: ConversationMemory,
+    tools: Option<ToolSet>,
+    skills: Option<SkillSet>,
+    /// Agent-level system prompt (its persona/identity), fixed across tasks.
     system_prompt: String,
-    tools: Option<Arc<dyn IterationTools>>,
-    skills: Option<Arc<dyn Skills>>,
-    /// Open group guard started in `run()` with the user's goal appended.
-    /// Kept alive until the first response lands so user+reply commit as one
-    /// group — preventing compaction from orphaning a reply with no user turn.
+    /// Cached `system_prompt` + skills context, assembled once and reused across
+    /// ticks. Empty means "no skill content, borrow `system_prompt` directly".
+    /// Rebuilt only when [`effective_prompt_dirty`](Self::effective_prompt_dirty)
+    /// is set — at build, or on a skill load/unload.
+    effective_prompt: String,
+    effective_prompt_dirty: bool,
+    /// Open group guard kept alive from `run()` until the first response, so
+    /// the user turn and the assistant reply commit as one group — preventing
+    /// compaction from orphaning a reply with no user turn.
     open_turn: Option<GroupGuard>,
     next_iteration: IterationId,
     lifecycle: Lifecycle,
 }
 
 impl BaseAgent {
-    pub fn new(llm: ClawApi, pool: Arc<MemoryTaskPool>, config: BaseAgentConfig) -> Self {
-        let memory = ConversationMemory::new(
-            config.agent_id.0,
-            ConversationConfig::new(config.memory_dir),
-            ConversationDeps {
-                fs: config.fs,
-                pool,
-                compactor: config.compactor,
-            },
-        );
-        Self::with_memory(llm, memory)
-    }
-
-    /// Construct with a caller-owned [`ConversationMemory`].
+    /// Start building an agent over a caller-owned [`ConversationMemory`].
     ///
-    /// Use this when the caller needs to inspect the conversation without going
-    /// through `BaseAgent`. Clone the memory before passing it in — the clone
-    /// shares the same live `Arc`-backed state:
+    /// The agent's only construction inputs are its LLM client and its memory;
+    /// how the memory is built (and keyed) is the caller's concern, via
+    /// [`ConversationMemory::new`]. The caller may keep a clone of the memory to
+    /// inspect the conversation without going through `BaseAgent`:
     ///
     /// ```ignore
     /// let memory = ConversationMemory::new(agent_id, config, deps);
     /// let view = memory.clone();
-    /// let agent = BaseAgent::with_memory(llm, memory);
-    /// // later:
-    /// let messages = view.messages();
+    /// let agent = BaseAgent::builder(llm, memory).build();
+    /// // later: let messages = view.messages();
     /// ```
-    pub fn with_memory(llm: ClawApi, memory: ConversationMemory) -> Self {
-        Self {
+    pub fn builder(llm: ClawApi, memory: ConversationMemory) -> BaseAgentBuilder {
+        BaseAgentBuilder {
             llm,
-            interruption: AgentInterruption {
-                flag: Arc::new(AtomicBool::new(false)),
-            },
             memory,
-            system_prompt: String::new(),
             tools: None,
             skills: None,
-            open_turn: None,
-            next_iteration: IterationId(0),
-            lifecycle: Lifecycle::Idle,
+            system_prompt: String::new(),
+        }
+    }
+
+    /// Load one skill into context at runtime (no restart).
+    ///
+    /// Returns [`SkillError::NotFound`] if no skill set is configured or the
+    /// registry has no such skill.
+    pub fn load_skill(&mut self, group: &'static str, id: SkillId) -> Result<(), SkillError> {
+        match self.skills.as_mut() {
+            Some(skills) => {
+                skills.load(group, id)?;
+                self.effective_prompt_dirty = true;
+                Ok(())
+            }
+            None => Err(SkillError::NotFound(id)),
+        }
+    }
+
+    /// Load a whole [`SkillGroup`] into context at runtime. No-op if the agent
+    /// has no skill set configured.
+    ///
+    /// Returns [`SkillError`] if a skill in the group is not in the registry.
+    pub fn load_skill_group(&mut self, group: SkillGroup) -> Result<(), SkillError> {
+        match self.skills.as_mut() {
+            Some(skills) => {
+                skills.load_group(group)?;
+                self.effective_prompt_dirty = true;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Unload a skill from context at runtime. No-op if absent.
+    pub fn unload_skill(&mut self, id: &SkillId) {
+        if let Some(skills) = self.skills.as_mut() {
+            skills.unload(id);
+            self.effective_prompt_dirty = true;
         }
     }
 
@@ -229,9 +276,6 @@ impl BaseAgent {
         if self.lifecycle == Lifecycle::Running {
             return Err(AgentError::Busy);
         }
-        self.system_prompt = params.system_prompt;
-        self.tools = params.tools;
-        self.skills = params.skills;
         self.next_iteration = IterationId(0);
         let turn = self.memory.group();
         turn.append_user(params.goal);
@@ -251,6 +295,13 @@ impl BaseAgent {
         let iteration_id = self.next_iteration;
         self.next_iteration = IterationId(iteration_id.0.saturating_add(1));
 
+        // Rebuild the combined prompt only when the base prompt or skills changed;
+        // otherwise this is a no-op and we reuse the cached string below.
+        if let Err(error) = self.refresh_effective_prompt() {
+            return self.on_skill_error(error);
+        }
+        let system_prompt = self.effective_prompt();
+
         let messages = self.memory.messages();
 
         let outcome = {
@@ -260,9 +311,9 @@ impl BaseAgent {
             };
             let step = IterationStep {
                 iteration_id,
-                system_prompt: SystemPrompt(self.system_prompt.as_str()),
+                system_prompt: SystemPrompt(system_prompt),
                 messages: ChatMessages(&messages),
-                tools: self.tools.as_deref(),
+                tools: self.tools.as_ref(),
             };
             iteration_loop.run(step)
         };
@@ -271,6 +322,43 @@ impl BaseAgent {
             Ok(IterationOutcome::Completed(outcome)) => self.on_completed(outcome.kind),
             Ok(IterationOutcome::Preempted(outcome)) => self.on_preempted(outcome),
             Err(err) => self.on_error(err),
+        }
+    }
+
+    /// Rebuild the cached combined prompt if it is stale; otherwise a no-op.
+    ///
+    /// When the loaded skills produce content, the cache holds `system_prompt`
+    /// concatenated with it (allocated once per change). When there is none, the
+    /// cache is left empty as the signal to borrow `system_prompt` directly — see
+    /// [`effective_prompt`](Self::effective_prompt).
+    fn refresh_effective_prompt(&mut self) -> Result<(), SkillError> {
+        if !self.effective_prompt_dirty {
+            return Ok(());
+        }
+        let skill_context = match self.skills.as_mut() {
+            Some(skills) => skills.context()?,
+            None => "",
+        };
+        self.effective_prompt.clear();
+        if !skill_context.is_empty() {
+            self.effective_prompt.push_str(&self.system_prompt);
+            self.effective_prompt.push_str("\n\n");
+            self.effective_prompt.push_str(skill_context);
+        }
+        self.effective_prompt_dirty = false;
+        Ok(())
+    }
+
+    /// The prompt to send this iteration — the cached combined prompt when skills
+    /// contributed content, else the base prompt borrowed with no copy.
+    ///
+    /// Assumes [`refresh_effective_prompt`](Self::refresh_effective_prompt) ran
+    /// this tick so the cache is current.
+    fn effective_prompt(&self) -> &str {
+        if self.effective_prompt.is_empty() {
+            &self.system_prompt
+        } else {
+            &self.effective_prompt
         }
     }
 
@@ -319,6 +407,80 @@ impl BaseAgent {
     fn on_error(&mut self, err: IterationLoopError) -> BaseAgentState {
         log::warn!("base_agent iteration failed: {err}");
         self.lifecycle = Lifecycle::Terminal;
-        BaseAgentState::Failed(err)
+        BaseAgentState::Failed(AgentRunError::Iteration(err))
+    }
+
+    /// A failure assembling skill context ends the task before the iteration.
+    fn on_skill_error(&mut self, err: SkillError) -> BaseAgentState {
+        log::warn!("base_agent skill context failed: {err}");
+        self.lifecycle = Lifecycle::Terminal;
+        BaseAgentState::Failed(AgentRunError::Skill(err))
+    }
+}
+
+/// Builder for a [`BaseAgent`], collecting all construction-time configuration.
+///
+/// Separates the *build* phase from the *run* phase: tools and skills are set
+/// here (optional, any order), and [`build`](Self::build) produces a finished
+/// `BaseAgent` that exposes only the runtime API (`run`/`tick`/`load_skill`/…).
+/// You cannot drive an agent before building it, and the consuming setters can't
+/// be mixed with the agent's `&mut self` methods — the misuse that the two-phase
+/// split prevents.
+#[must_use = "a BaseAgentBuilder does nothing until `.build()` is called"]
+pub struct BaseAgentBuilder {
+    llm: ClawApi,
+    memory: ConversationMemory,
+    tools: Option<ToolSet>,
+    skills: Option<SkillSet>,
+    system_prompt: String,
+}
+
+impl BaseAgentBuilder {
+    /// Set the tools available to the agent across all tasks.
+    ///
+    /// Takes a pre-built [`ToolSet`] so construction (which can fail on duplicate
+    /// names) stays in one place; build it with
+    /// [`ToolSet::from_groups`](crate::tools::ToolSet::from_groups) or
+    /// [`ToolSet::new`](crate::tools::ToolSet::new).
+    pub fn with_tools(mut self, tools: ToolSet) -> Self {
+        self.tools = Some(tools);
+        self
+    }
+
+    /// Set the agent's skills.
+    ///
+    /// The [`SkillSet`] is the agent's loaded-skill state; it stays mutable after
+    /// build so skills can be loaded or unloaded at runtime via
+    /// [`BaseAgent::load_skill`] / [`BaseAgent::unload_skill`].
+    pub fn with_skills(mut self, skills: SkillSet) -> Self {
+        self.skills = Some(skills);
+        self
+    }
+
+    /// Set the agent's system prompt — its instructions/persona, fixed across
+    /// all of its tasks. Defaults to empty.
+    pub fn with_system_prompt(mut self, system_prompt: impl Into<String>) -> Self {
+        self.system_prompt = system_prompt.into();
+        self
+    }
+
+    /// Finish configuration and produce a runnable [`BaseAgent`].
+    pub fn build(self) -> BaseAgent {
+        BaseAgent {
+            llm: self.llm,
+            interruption: AgentInterruption {
+                flag: Arc::new(AtomicBool::new(false)),
+            },
+            memory: self.memory,
+            tools: self.tools,
+            skills: self.skills,
+            system_prompt: self.system_prompt,
+            effective_prompt: String::new(),
+            // Build the combined prompt on the first tick.
+            effective_prompt_dirty: true,
+            open_turn: None,
+            next_iteration: IterationId(0),
+            lifecycle: Lifecycle::Idle,
+        }
     }
 }

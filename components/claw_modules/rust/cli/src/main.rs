@@ -90,6 +90,24 @@ impl ClawFs for DiskFs {
             Err(e) => Err(FsError::Io(e.to_string())),
         }
     }
+
+    fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError> {
+        let entries = std::fs::read_dir(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                FsError::NotFound
+            } else {
+                FsError::Io(e.to_string())
+            }
+        })?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| FsError::Io(e.to_string()))?;
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +230,9 @@ fn main() {
         },
     );
     let memory_view = memory.clone();
-    let mut agent = BaseAgent::with_memory(make_llm(), memory);
+    let mut agent = BaseAgent::builder(make_llm(), memory)
+        .with_system_prompt(SYSTEM_PROMPT)
+        .build();
 
     eprintln!("Memory: {MEMORY_DIR}");
     eprintln!("Type your message and press Enter. Empty line or Ctrl-D to quit.\n");
@@ -243,12 +263,7 @@ fn main() {
             continue;
         }
 
-        if let Err(err) = agent.run(RunParams {
-            goal: input,
-            system_prompt: SYSTEM_PROMPT.into(),
-            tools: None,
-            skills: None,
-        }) {
+        if let Err(err) = agent.run(RunParams { goal: input }) {
             eprintln!("run error: {err}");
             continue;
         }
