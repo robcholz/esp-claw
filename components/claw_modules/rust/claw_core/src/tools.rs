@@ -1,7 +1,7 @@
 //! Tools: model-callable units ([`Tool`]), named bundles ([`ToolGroup`]), and the
 //! per-agent aggregate ([`ToolSet`]) the iteration loop consumes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -209,6 +209,60 @@ impl ToolSet {
         })
     }
 
+    /// An empty set — no tools, no schemas. The infallible base other groups are
+    /// merged onto with [`extend_with_group`](Self::extend_with_group).
+    pub fn empty() -> Self {
+        Self {
+            by_name: HashMap::new(),
+            schemas_json: None,
+        }
+    }
+
+    /// Merge another [`ToolGroup`] into this set, re-checking the flat-unique-name
+    /// rule against the tools already present.
+    ///
+    /// Used to fold an agent's built-in (internal) tool group onto the caller's
+    /// tools after construction. The combined schema array is rebuilt once here.
+    ///
+    /// # Errors
+    ///
+    /// [`ToolSetError::DuplicateToolName`] if a tool in `group` collides with one
+    /// already in the set (or another in the same group); no tool is inserted past
+    /// the collision and the existing schema array is left intact.
+    pub fn extend_with_group(&mut self, group: ToolGroup) -> Result<(), ToolSetError> {
+        let group_name = group.name;
+        for tool in group.tools {
+            let name = tool.name();
+            if self.by_name.contains_key(name) {
+                return Err(ToolSetError::DuplicateToolName(name));
+            }
+            let schema = tool.schema();
+            debug_assert!(
+                serde_json::from_str::<Value>(schema).is_ok_and(|value| value.is_object()),
+                "tool '{name}' returned an invalid JSON object schema: {schema}"
+            );
+            self.by_name.insert(
+                name,
+                Entry {
+                    tool,
+                    group: group_name,
+                },
+            );
+        }
+        self.rebuild_schemas();
+        Ok(())
+    }
+
+    /// Re-serialize the combined `[schema, …]` array from the current entries.
+    fn rebuild_schemas(&mut self) {
+        let schemas: Vec<&str> = self
+            .by_name
+            .values()
+            .map(|entry| entry.tool.schema())
+            .collect();
+        self.schemas_json = (!schemas.is_empty()).then(|| format!("[{}]", schemas.join(",")));
+    }
+
     /// True when no tools were added.
     pub fn is_empty(&self) -> bool {
         self.by_name.is_empty()
@@ -236,3 +290,66 @@ impl ToolSet {
     }
 }
 
+/// The set of tool names allowed to *execute* in the current phase ("soft-hide"
+/// gating).
+///
+/// Soft-hide keeps the full [`ToolSet`] schema (the superset) in the prompt so
+/// the cached `tools` prefix never changes, while restricting which of those
+/// tools may actually run right now. The iteration loop consults this before
+/// invoking each tool and refuses any call whose name is absent (the model is
+/// handed a tool error instead). A `None` allow-set elsewhere means "ungated":
+/// every tool in the set may run.
+///
+/// Names are `&'static str` to match [`ToolHandler::name`]; the allow-set is
+/// built from the same compile-time identities.
+///
+/// # Examples
+///
+/// ```
+/// use claw_core::AllowedTools;
+///
+/// let allowed = AllowedTools::new(["read_file", "list_dir"]);
+/// assert!(allowed.contains("read_file"));
+/// assert!(!allowed.contains("write_file"));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AllowedTools {
+    names: HashSet<&'static str>,
+}
+
+impl AllowedTools {
+    /// Build an allow-set from a collection of permitted tool names.
+    pub fn new(names: impl IntoIterator<Item = &'static str>) -> Self {
+        Self {
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// True when `name` is permitted to execute this phase.
+    pub fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    /// True when no tool is permitted (an empty allow-set blocks everything).
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The permitted names in a stable (alphabetical) order.
+    ///
+    /// The backing set is unordered; sorting gives deterministic output for the
+    /// phase note built from this allow-set (and for tests).
+    pub(crate) fn sorted_names(&self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self.names.iter().copied().collect();
+        names.sort_unstable();
+        names
+    }
+}
+
+impl FromIterator<&'static str> for AllowedTools {
+    fn from_iter<T: IntoIterator<Item = &'static str>>(iter: T) -> Self {
+        Self {
+            names: iter.into_iter().collect(),
+        }
+    }
+}
