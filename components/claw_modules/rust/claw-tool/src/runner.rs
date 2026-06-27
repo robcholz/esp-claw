@@ -14,11 +14,14 @@
 //! hint surfaced via [`is_concurrent`](ToolRunner::is_concurrent) — is the seam a
 //! future async runner grows into: side-effect-free `concurrent` calls awaited
 //! together, serializing ones run in order. Keeping that decision *here* means the
-//! caller does not change when concurrency lands.
+//! caller does not change when concurrency lands. The per-call retry budget
+//! (`invoke_with_retries`) is the other half of that seam. See the workspace
+//! `ROADMAP.md` ("Async, fair-scheduling tool runner") for the planned backoff,
+//! preemption, and fair-scheduling work.
 
 use claw_permission::{Action, PermissionDecision};
 
-use crate::handler::{ToolError, ToolInvocation, ToolOutput};
+use crate::handler::{ToolError, ToolInvocation, ToolInvokeError, ToolOutput};
 use crate::set::ToolSet;
 
 /// The permission seam the runner consults before executing a classified call.
@@ -95,21 +98,21 @@ impl<'a> ToolRunner<'a> {
 
     /// Gate `call` and, if permitted, execute it.
     ///
-    /// # Errors
-    ///
-    /// Propagates [`ToolError`] from dispatch (e.g. an unknown tool or a tool that
-    /// errored). Refusals (soft-hide / permission deny / ask) are *not* errors —
-    /// they come back as a [`CallOutcome`] the model can react to.
-    pub fn run_one(&self, call: &ToolInvocation<'_>) -> Result<CallOutcome, ToolError> {
+    /// Infallible: every path — soft-hide block, permission deny / ask, a tool
+    /// error, an unknown tool, or a clean run — produces a [`CallOutcome`] the
+    /// caller turns into a matched tool message. Tool-layer failures are handed
+    /// back as `ok = false` content the model can self-correct from, never as an
+    /// error that aborts the iteration.
+    pub fn run_one(&self, call: &ToolInvocation<'_>) -> CallOutcome {
         // 1. Soft-hide gating: the schema superset reached the model, but a tool
         //    the set does not currently allow must not run this phase.
         if !self.tools.is_allowed(call.name) {
-            return Ok(CallOutcome {
+            return CallOutcome {
                 content: blocked_tool_message(call.name),
                 ok: false,
                 blocked: true,
                 approval: None,
-            });
+            };
         }
 
         // 2. Permission gating: classify the call and ask the policy. An unknown
@@ -119,10 +122,10 @@ impl<'a> ToolRunner<'a> {
             match gate.decide(&action) {
                 PermissionDecision::Allow => {}
                 PermissionDecision::Deny { reason } => {
-                    return Ok(CallOutcome::ran(denied_tool_message(call.name, &reason), false));
+                    return CallOutcome::ran(denied_tool_message(call.name, &reason), false);
                 }
                 PermissionDecision::Ask { reason } => {
-                    return Ok(CallOutcome {
+                    return CallOutcome {
                         content: ask_tool_message(call.name),
                         ok: false,
                         blocked: false,
@@ -130,15 +133,44 @@ impl<'a> ToolRunner<'a> {
                             summary: reason,
                             signature: action.signature(),
                         }),
-                    });
+                    };
                 }
             }
         }
 
-        // 3. Execute.
-        let ToolOutput { output, ok } = self.tools.invoke(call)?;
-        Ok(CallOutcome::ran(output, ok))
+        // 3. Execute — optional per-call automatic re-invocation when the handler
+        // returns a non-empty [`ToolRetryCount`]; otherwise surface a tool message.
+        match invoke_with_retries(self.tools, call) {
+            Ok(ToolOutput { output, ok }) => CallOutcome::ran(output, ok),
+            Err(error) => invoke_failure_to_outcome(call, error),
+        }
     }
+}
+
+/// Invoke `call`, re-running the same invocation when the handler supplies a
+/// [`ToolRetryCount`]. Intermediate failures are not surfaced to the model; the
+/// final failure is reduced to its [`ToolError`] (the budget is spent).
+fn invoke_with_retries(
+    tools: &ToolSet,
+    call: &ToolInvocation<'_>,
+) -> Result<ToolOutput, ToolError> {
+    let mut extra_attempts = 0u32;
+    loop {
+        match tools.invoke(call) {
+            Ok(output) => return Ok(output),
+            Err(ToolInvokeError { error, retries }) => {
+                if extra_attempts < retries.get() {
+                    extra_attempts = extra_attempts.saturating_add(1);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn invoke_failure_to_outcome(call: &ToolInvocation<'_>, error: ToolError) -> CallOutcome {
+    CallOutcome::ran(error.model_message(call.name), false)
 }
 
 /// Content handed to the model when soft-hide gating refuses a call. Worded so
@@ -185,7 +217,9 @@ fn display_name(name: &str) -> &str {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::handler::{Tool, ToolHandler, ToolOutput};
+    use crate::handler::{
+        Tool, ToolHandler, ToolInvokeError, ToolOutput, ToolRetryCount, tool_invoke_err_with_retries,
+    };
     use crate::set::{AllowedTools, ToolGroup};
     use claw_permission::{Action, RiskClass};
 
@@ -202,7 +236,7 @@ mod tests {
         fn classify(&self, _call: &ToolInvocation<'_>) -> Action {
             Action::new("risky", RiskClass::High)
         }
-        fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolError> {
+        fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
             Ok(ToolOutput {
                 output: "ran".into(),
                 ok: true,
@@ -235,7 +269,7 @@ mod tests {
         let tools = tools();
         let gate = FixedGate(PermissionDecision::Allow);
         let runner = ToolRunner::new(&tools, Some(&gate));
-        let outcome = runner.run_one(&call()).unwrap();
+        let outcome = runner.run_one(&call());
         assert_eq!(outcome.content, "ran");
         assert!(outcome.ok);
         assert!(outcome.approval.is_none());
@@ -248,7 +282,7 @@ mod tests {
             reason: "no".into(),
         });
         let runner = ToolRunner::new(&tools, Some(&gate));
-        let outcome = runner.run_one(&call()).unwrap();
+        let outcome = runner.run_one(&call());
         assert!(!outcome.ok);
         assert!(outcome.approval.is_none());
         assert!(outcome.content.contains("denied by policy"));
@@ -261,7 +295,7 @@ mod tests {
             reason: "confirm".into(),
         });
         let runner = ToolRunner::new(&tools, Some(&gate));
-        let outcome = runner.run_one(&call()).unwrap();
+        let outcome = runner.run_one(&call());
         assert!(!outcome.ok);
         let approval = outcome.approval.expect("approval needed");
         assert_eq!(approval.summary, "confirm");
@@ -275,7 +309,7 @@ mod tests {
         // Even an Allow gate never runs: soft-hide refuses first.
         let gate = FixedGate(PermissionDecision::Allow);
         let runner = ToolRunner::new(&tools, Some(&gate));
-        let outcome = runner.run_one(&call()).unwrap();
+        let outcome = runner.run_one(&call());
         assert!(outcome.blocked);
         assert!(!outcome.ok);
     }
@@ -284,8 +318,89 @@ mod tests {
     fn no_gate_runs_normally() {
         let tools = tools();
         let runner = ToolRunner::new(&tools, None);
-        let outcome = runner.run_one(&call()).unwrap();
+        let outcome = runner.run_one(&call());
         assert_eq!(outcome.content, "ran");
         assert!(outcome.ok);
+    }
+
+    #[test]
+    fn schema_validation_failure_becomes_recoverable_tool_message() {
+        struct NeedsNameTool;
+        impl ToolHandler for NeedsNameTool {
+            fn name(&self) -> &str {
+                "needs_name"
+            }
+            fn schema(&self) -> &str {
+                r#"{
+                    "type": "function",
+                    "function": {
+                        "name": "needs_name",
+                        "parameters": {
+                            "type": "object",
+                            "properties": { "name": { "type": "string" } },
+                            "required": ["name"]
+                        }
+                    }
+                }"#
+            }
+            fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
+                Ok(ToolOutput {
+                    output: "ran".into(),
+                    ok: true,
+                })
+            }
+        }
+        let tools = ToolSet::new([Tool::new(NeedsNameTool)]).unwrap();
+        let runner = ToolRunner::new(&tools, None);
+        let outcome = runner.run_one(&ToolInvocation {
+            id: Some("t1"),
+            name: "needs_name",
+            arguments_json: "{}",
+        });
+        assert!(!outcome.ok);
+        assert!(outcome.content.contains("schema validation"));
+    }
+
+    #[test]
+    fn per_call_retry_reinvokes_before_surfacing_error() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct FlakyTool {
+            calls: AtomicU32,
+        }
+        impl ToolHandler for FlakyTool {
+            fn name(&self) -> &str {
+                "flaky"
+            }
+            fn schema(&self) -> &str {
+                r#"{"type":"function","function":{"name":"flaky","parameters":{"type":"object","properties":{}}}}"#
+            }
+            fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(tool_invoke_err_with_retries(
+                        ToolError::invoke_rejected("transient"),
+                        ToolRetryCount::extra(1),
+                    ))
+                } else {
+                    Ok(ToolOutput {
+                        output: "ok after retry".into(),
+                        ok: true,
+                    })
+                }
+            }
+        }
+
+        let tools = ToolSet::new([Tool::new(FlakyTool {
+            calls: AtomicU32::new(0),
+        })])
+        .unwrap();
+        let runner = ToolRunner::new(&tools, None);
+        let outcome = runner.run_one(&ToolInvocation {
+            id: Some("t1"),
+            name: "flaky",
+            arguments_json: "{}",
+        });
+        assert!(outcome.ok);
+        assert_eq!(outcome.content, "ok after retry");
     }
 }

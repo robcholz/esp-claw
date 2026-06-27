@@ -13,7 +13,8 @@
 
 use claw_permission::{Action, PermissionDecision, RiskClass};
 use claw_tool::{
-    Tool, ToolError, ToolGate, ToolHandler, ToolInvocation, ToolOutput, ToolRunner, ToolSet,
+    Tool, ToolGate, ToolHandler, ToolInvocation, ToolInvokeError, ToolOutput, ToolRunner,
+    ToolSet,
 };
 
 /// A demo tool that classifies a "write" verb as risky so the permission path is
@@ -50,7 +51,7 @@ impl ToolHandler for DemoTool {
         Action::new(self.name.clone(), risk)
     }
 
-    fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolError> {
+    fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
         Ok(ToolOutput {
             output: format!("{} ran", self.name),
             ok: true,
@@ -90,11 +91,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runner = ToolRunner::new(&tools, Some(&gate));
 
     // Safe tool: allowed, runs.
-    let outcome = runner.run_one(&call("read_file"))?;
+    let outcome = runner.run_one(&call("read_file"));
     println!("read_file  -> ok={} content={:?}", outcome.ok, outcome.content);
 
     // High-risk tool: the gate asks for approval; the tool does NOT run.
-    let outcome = runner.run_one(&call("write_file"))?;
+    let outcome = runner.run_one(&call("write_file"));
     match outcome.approval {
         Some(approval) => println!(
             "write_file -> approval needed: summary={:?} signature={:?}",

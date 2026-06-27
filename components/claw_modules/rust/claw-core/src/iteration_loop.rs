@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use claw_tool::{ApprovalNeeded, CallOutcome, ToolError, ToolGate, ToolInvocation, ToolRunner, ToolSet};
+use claw_tool::{ApprovalNeeded, CallOutcome, ToolGate, ToolInvocation, ToolRunner, ToolSet};
 use claw_api::{ChatError, ChatRequest, ClawApi, ClawApiError, LlmResponse, RetryPolicy};
 
 use claw_utils::TruncatedText;
@@ -32,8 +32,6 @@ pub enum IterationLoopError {
     MissingTools,
     #[error(transparent)]
     Chat(#[from] ChatError),
-    #[error(transparent)]
-    Tool(#[from] ToolError),
 }
 
 /// Checkpoint where preemption was detected. The iteration is terminal at this point.
@@ -412,14 +410,11 @@ fn run_tool_calls(
             ok,
             blocked,
             approval,
-        } = match runner.run_one(&ToolInvocation {
+        } = runner.run_one(&ToolInvocation {
             id: Some(&tc.id),
             name: &tc.name,
             arguments_json: &tc.arguments_json,
-        }) {
-            Ok(outcome) => outcome,
-            Err(err) => return ToolRoundResult::Failed(IterationLoopError::Tool(err)),
-        };
+        });
         // Tool output is free-form text -> message slot; keep ok/blocked as fields.
         tracing::info!(ok, blocked, "{}", TruncatedText::new(&content));
 
@@ -478,7 +473,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use claw_tool::{AllowedTools, Tool, ToolGroup, ToolHandler, ToolOutput};
+    use claw_tool::{AllowedTools, Tool, ToolGroup, ToolHandler, ToolInvokeError, ToolOutput};
     use claw_api::ToolCall;
     use serde_json::json;
 
@@ -613,7 +608,7 @@ mod tests {
                 r#"{"type":"function","function":{"name":""}}"#
             }
 
-            fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolError> {
+            fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
                 Ok(ToolOutput {
                     output: "done".into(),
                     ok: false,
@@ -688,7 +683,7 @@ mod tests {
             fn schema(&self) -> &str {
                 r#"{"type":"function","function":{"name":"writer"}}"#
             }
-            fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolError> {
+            fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
                 Ok(ToolOutput {
                     output: "wrote".into(),
                     ok: true,
