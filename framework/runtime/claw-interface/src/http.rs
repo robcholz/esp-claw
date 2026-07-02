@@ -591,7 +591,7 @@ mod httpmock {
 
     /// A [`Default`]-constructible scripted transport for systems that mint their
     /// own clients and choose the transport by *type* (e.g. `FsAgentFactory<F, H>`
-    /// / `AgentSystemBuilder<F, H>` with `H = SharedScriptHttp`).
+    /// / `AgentSystem` with `H = SharedScriptHttp`).
     ///
     /// A plain [`ScriptedHttp`] can't be injected into those, because the system
     /// constructs each `H::default()` internally. `SharedScriptHttp` bridges the
@@ -923,7 +923,7 @@ mod realhttp {
 #[cfg(feature = "realhttp")]
 pub use realhttp::RealHttp;
 
-/// Shared host-only test doubles + helpers for the async-seam test modules
+/// Shared host-target test doubles + helpers for the async-seam test modules
 /// below. Kept in one place so the hand-rolled `block_on` tests and the
 /// `embedded-executor` integration tests exercise the same transports.
 ///
