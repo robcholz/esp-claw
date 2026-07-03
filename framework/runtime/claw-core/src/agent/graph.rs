@@ -8,8 +8,8 @@
 //! Two seams reach the graph:
 //! - **self-affecting** control (`end_conversation`) goes through the agent's own
 //!   `ControlSink` (in [`tools`](crate::agent::tools)), not this module;
-//! - **graph-affecting** actions (spawn / resolve-approval / delete) are emitted
-//!   as a [`GraphEffect`] through a [`GraphHost`], queued and applied by the
+//! - **graph-affecting** actions (spawn / delete) are emitted as a
+//!   [`GraphEffect`] through a [`GraphHost`], queued and applied by the
 //!   orchestrator instance *after* the tick, so a tool never mutates the live
 //!   graph mid-tick. Read-only queries ([`GraphHost::snapshot`]) return
 //!   synchronously.
@@ -76,16 +76,6 @@ pub enum GraphEffect {
         goal: String,
         /// What becomes of the child once it yields (one-shot vs. persistent).
         termination: TerminationPolicy,
-    },
-    /// Resolve `target`'s pending approval with the root's classified `verdict`
-    /// (and optional free-text `note`).
-    ResolveApproval {
-        /// The agent whose pending approval is being resolved.
-        target: AgentId,
-        /// The root's classification of the user's reply.
-        verdict: ApprovalVerdict,
-        /// The user's words / reason, used when rejecting.
-        note: Option<String>,
     },
     /// Remove `target` and its whole subtree. The instance honors this only when
     /// `target` is a descendant of the emitter (an agent may reap its own
@@ -171,7 +161,7 @@ pub trait GraphHost: Send + Sync {
 ///
 /// One per agent, built at construction over the agent's own id and its
 /// [`GraphHost`]. It is the ergonomic façade over [`GraphHost`]: tools call typed
-/// methods ([`spawn`](Self::spawn), [`respond_to_approval`](Self::respond_to_approval))
+/// methods ([`spawn`](Self::spawn), [`delete_subagent`](Self::delete_subagent))
 /// and never touch [`GraphEffect`] or the queue directly. Self-affecting control
 /// (`end_conversation`) does *not* go through here — it stays on the agent's own
 /// `ControlSink`. Approval is not a tool: it is raised by the permission policy
@@ -211,24 +201,6 @@ impl AgentContext {
             },
         );
         child
-    }
-
-    /// Report the root's `verdict` (with optional `note`) for `target`'s pending
-    /// approval.
-    pub(crate) fn respond_to_approval(
-        &self,
-        target: AgentId,
-        verdict: ApprovalVerdict,
-        note: Option<String>,
-    ) {
-        self.host.emit(
-            self.id,
-            GraphEffect::ResolveApproval {
-                target,
-                verdict,
-                note,
-            },
-        );
     }
 
     /// Request removal of `target` (and its subtree). The instance ignores it
@@ -279,18 +251,6 @@ fn is_strict_descendant(all: &[AgentSnapshot], ancestor: AgentId, node: AgentId)
         current = snapshot_parent(all, parent);
     }
     false
-}
-
-/// The root's classification of a user's reply to a pending approval.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ApprovalVerdict {
-    /// A clear yes — the waiting agent is approved.
-    Yes,
-    /// A clear no — the waiting agent is rejected (with the note as the reason).
-    No,
-    /// Neither a clear yes nor no — treated as a rejection carrying the user's
-    /// words, so the waiting agent can reconsider.
-    Other,
 }
 
 /// Which kinds an agent may spawn — the resolved, runtime form of a manifest's
@@ -375,21 +335,20 @@ pub(crate) mod test_support {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::agent::AgentIdAllocator;
 
     /// A [`GraphHost`] that records every emitted effect, hands out ascending ids
-    /// from a private counter, and returns a preset snapshot.
+    /// from a shared [`AgentIdAllocator`], and returns a preset snapshot.
     #[derive(Default)]
     pub(crate) struct RecordingHost {
-        next: Mutex<usize>,
+        next: AgentIdAllocator,
         pub(crate) effects: Mutex<Vec<(AgentId, GraphEffect)>>,
         snapshot: Mutex<Vec<AgentSnapshot>>,
     }
 
     impl GraphHost for RecordingHost {
         fn next_id(&self) -> AgentId {
-            let mut next = self.next.lock().unwrap();
-            *next += 1;
-            AgentId(*next)
+            self.next.next()
         }
         fn emit(&self, requester: AgentId, effect: GraphEffect) {
             self.effects.lock().unwrap().push((requester, effect));
@@ -400,7 +359,7 @@ pub(crate) mod test_support {
     }
 
     /// A minimal snapshot of `id` parented to `parent` for the read-path tests.
-    pub(crate) fn snap(id: usize, parent: Option<usize>, depth: u16) -> AgentSnapshot {
+    pub(crate) fn snap(id: u32, parent: Option<u32>, depth: u16) -> AgentSnapshot {
         AgentSnapshot {
             id: AgentId(id),
             kind: AgentKind::new("worker"),
@@ -432,7 +391,7 @@ pub(crate) mod test_support {
             .iter()
             .filter_map(|(_, effect)| match effect {
                 GraphEffect::Spawn { kind, .. } => Some(kind.clone()),
-                GraphEffect::ResolveApproval { .. } | GraphEffect::Delete { .. } => None,
+                GraphEffect::Delete { .. } => None,
             })
             .collect()
     }
@@ -455,11 +414,11 @@ mod tests {
         let host = host_with_tree(tree);
 
         let ctx1 = context_for(Arc::clone(&host) as Arc<dyn GraphHost>, AgentId(1));
-        let ids: Vec<usize> = ctx1.list_subagents().iter().map(|s| s.id.0).collect();
+        let ids: Vec<u32> = ctx1.list_subagents().iter().map(|s| s.id.0).collect();
         assert_eq!(ids, vec![2, 3]);
 
         let ctx2 = context_for(host as Arc<dyn GraphHost>, AgentId(2));
-        let ids: Vec<usize> = ctx2.list_subagents().iter().map(|s| s.id.0).collect();
+        let ids: Vec<u32> = ctx2.list_subagents().iter().map(|s| s.id.0).collect();
         assert_eq!(ids, vec![3]);
     }
 

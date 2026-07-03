@@ -5,11 +5,10 @@ use claw_capability::{
     CapabilityError, ChannelAdapter, ChannelFuture, ChannelRuntime, InboundMessage,
     OutboundMessage, Registry,
 };
-use claw_core::{
-    DeliverError, DriveOutput, Orchestrator, SessionId, SessionMessage, SessionRecord,
-};
+use claw_core::{DeliverError, DeliveryKind, DriveOutput, Orchestrator, SessionId};
+use claw_interface::{ClawFs, ClawHttp, ClawTimer};
 
-use crate::AgentError;
+use crate::{AgentError, SessionBinding, SessionRecord};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ChannelChatKey {
@@ -51,17 +50,27 @@ impl SessionChannelRoute {
     }
 }
 
-pub struct ChannelRouter {
-    orchestrator: Arc<Orchestrator>,
+pub struct ChannelRouter<F, H, Timer>
+where
+    F: ClawFs + Clone + Default + 'static,
+    H: ClawHttp + Default + 'static,
+    Timer: ClawTimer + Default + 'static,
+{
+    orchestrator: Arc<Orchestrator<F, H, Timer>>,
     channels: HashMap<String, Arc<dyn ChannelAdapter>>,
     chat_sessions: Mutex<HashMap<ChannelChatKey, SessionId>>,
     session_routes: Mutex<HashMap<SessionId, SessionChannelRoute>>,
     open: Mutex<bool>,
 }
 
-impl ChannelRouter {
+impl<F, H, Timer> ChannelRouter<F, H, Timer>
+where
+    F: ClawFs + Clone + Default + 'static,
+    H: ClawHttp + Default + 'static,
+    Timer: ClawTimer + Default + 'static,
+{
     pub fn new(
-        orchestrator: Arc<Orchestrator>,
+        orchestrator: Arc<Orchestrator<F, H, Timer>>,
         registry: &Registry,
     ) -> Result<Arc<Self>, AgentError> {
         let mut channels = HashMap::new();
@@ -137,20 +146,46 @@ impl ChannelRouter {
     }
 
     pub async fn push_message(&self, message: InboundMessage) -> Result<(), CapabilityError> {
-        self.validate_inbound(&message)?;
-        let session = self.session_for(&message)?;
-        self.session_routes()
-            .insert(session, SessionChannelRoute::from_inbound(&message));
+        // Transport path: the delivery mode is derived from the message's opaque
+        // `extra_context` hint at this boundary (the transport layer never names a
+        // `DeliveryKind`).
+        let kind = DeliveryKind::from_extra_context(message.extra_context.as_deref());
+        self.push_with_kind(message, kind).await
+    }
 
+    /// Push `message` with an explicit [`DeliveryKind`], bypassing
+    /// `extra_context` derivation. Used by the `interrupt`/`cancel` facades, which
+    /// already know the mode as a value.
+    pub(crate) async fn push_with_kind(
+        &self,
+        message: InboundMessage,
+        kind: DeliveryKind,
+    ) -> Result<(), CapabilityError> {
+        let session = self.resolve_session(&message)?;
         let output = self
             .orchestrator
-            .deliver(
-                session,
-                SessionMessage::new(message.text, message.message_id, message.sender_id),
-            )
+            .submit(session, message.text, kind)
             .await
             .map_err(map_deliver_error)?;
-        self.surface_output(output)
+        self.surface_output(output)?;
+        Ok(())
+    }
+
+    /// Resolve and record the reply route for `message`, returning its bound
+    /// session. Separated so a concurrent driver can learn the target session
+    /// before starting an interruptible drive.
+    ///
+    /// # Errors
+    ///
+    /// [`CapabilityError::InvalidArg`] for an ill-formed message,
+    /// [`CapabilityError::NotFound`] when the channel is unknown or the chat is
+    /// not bound to a session.
+    fn resolve_session(&self, message: &InboundMessage) -> Result<SessionId, CapabilityError> {
+        self.validate_inbound(message)?;
+        let session = self.session_for(message)?;
+        self.session_routes()
+            .insert(session, SessionChannelRoute::from_inbound(message));
+        Ok(session)
     }
 
     pub fn new_session(&self) -> SessionId {
@@ -168,19 +203,22 @@ impl ChannelRouter {
         if channel.is_empty() || chat_id.is_empty() {
             return Err(CapabilityError::InvalidArg);
         }
-        if !self.channels.contains_key(channel) || !self.orchestrator.session_exists(session) {
+        if !self.channels.contains_key(channel) {
             return Err(CapabilityError::NotFound);
         }
 
         let key = ChannelChatKey::new(channel, chat_id);
         let mut chat_sessions = self.chat_sessions();
+        let mut session_routes = self.session_routes();
+        if !self.orchestrator.session_list().contains(&session) {
+            return Err(CapabilityError::NotFound);
+        }
         if let Some(existing) = chat_sessions.get(&key) {
             if *existing != session {
                 return Err(CapabilityError::AlreadyExists);
             }
         }
 
-        let mut session_routes = self.session_routes();
         if let Some(existing) = session_routes.get(&session) {
             if existing.channel != channel || existing.chat_id != chat_id {
                 return Err(CapabilityError::AlreadyExists);
@@ -197,12 +235,11 @@ impl ChannelRouter {
         self.orchestrator
             .session_list()
             .into_iter()
-            .map(|mut record| {
-                if let Some(route) = routes.get(&record.id) {
-                    record.channel = Some(route.channel.clone());
-                    record.chat_id = Some(route.chat_id.clone());
-                }
-                record
+            .map(|id| {
+                let binding = routes
+                    .get(&id)
+                    .map(|route| SessionBinding::new(route.channel.clone(), route.chat_id.clone()));
+                SessionRecord { id, binding }
             })
             .collect()
     }
@@ -210,7 +247,7 @@ impl ChannelRouter {
     pub fn delete_session(&self, session: SessionId) -> Result<(), CapabilityError> {
         self.orchestrator
             .session_delete(session)
-            .map_err(|error| CapabilityError::Failed(error.to_string()))?;
+            .map_err(map_session_error)?;
         self.session_routes().remove(&session);
         self.chat_sessions()
             .retain(|_, routed_session| *routed_session != session);
@@ -242,15 +279,6 @@ impl ChannelRouter {
     fn surface_output(&self, output: DriveOutput) -> Result<(), CapabilityError> {
         for reply in output.replies {
             self.send_to_session(reply.session, reply.text)?;
-        }
-        for approval in output.approvals {
-            self.send_to_session(
-                approval.session,
-                format!(
-                    "[approval needed: {} {}] {}",
-                    approval.agent, approval.approval, approval.summary
-                ),
-            )?;
         }
         Ok(())
     }
@@ -290,7 +318,12 @@ impl ChannelRouter {
     }
 }
 
-impl ChannelRuntime for ChannelRouter {
+impl<F, H, Timer> ChannelRuntime for ChannelRouter<F, H, Timer>
+where
+    F: ClawFs + Clone + Default + 'static,
+    H: ClawHttp + Default + 'static,
+    Timer: ClawTimer + Default + 'static,
+{
     fn push_message(&self, message: InboundMessage) -> ChannelFuture<'_> {
         Box::pin(async move { ChannelRouter::push_message(self, message).await })
     }
@@ -299,8 +332,15 @@ impl ChannelRuntime for ChannelRouter {
 fn map_deliver_error(error: DeliverError) -> CapabilityError {
     match error {
         DeliverError::SessionNotFound(_) => CapabilityError::NotFound,
+        DeliverError::Superseded => CapabilityError::InvalidState,
         DeliverError::Agent(message) => CapabilityError::Failed(message),
         DeliverError::Session(error) => CapabilityError::Failed(error.to_string()),
+    }
+}
+
+fn map_session_error(error: claw_core::SessionError) -> CapabilityError {
+    match error {
+        claw_core::SessionError::NotFound(_) => CapabilityError::NotFound,
     }
 }
 
@@ -312,11 +352,15 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Wake, Waker};
 
+    use claw_api::{BackendKind, ClawApiConfig};
     use claw_capability::{Capability, Registry};
-    use claw_context::Block;
-    use claw_core::agent::{Agent, AgentFactory, AgentId, AgentKind, GraphHost};
+    use claw_core::MapAgentResolver;
+    use claw_interface::{BlockingHttpAdapter, ImmediateTimer, MemFs, SharedScriptHttp};
 
     use super::*;
+
+    type TestOrchestrator =
+        Orchestrator<MemFs, BlockingHttpAdapter<SharedScriptHttp>, ImmediateTimer>;
 
     struct NoopWake;
 
@@ -332,22 +376,6 @@ mod tests {
             if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
                 return value;
             }
-        }
-    }
-
-    struct NeverFactory;
-
-    impl AgentFactory for NeverFactory {
-        fn create_agent(
-            &self,
-            _id: AgentId,
-            _kind: &AgentKind,
-            _goal: String,
-            _host: Arc<dyn GraphHost>,
-            _is_root: bool,
-            _inherited_context: Arc<[Block<'static>]>,
-        ) -> Result<Box<dyn Agent>, String> {
-            Err("unbound inbound must not create an agent".to_string())
         }
     }
 
@@ -371,13 +399,55 @@ mod tests {
         }
     }
 
+    fn web_registry() -> Registry {
+        let registry = Registry::new();
+        registry
+            .register(Capability::channel(Arc::new(TestChannel)))
+            .unwrap();
+        registry
+    }
+
+    fn test_orchestrator() -> Arc<TestOrchestrator> {
+        let llm_config = ClawApiConfig::new(
+            BackendKind::OpenAiCompatible,
+            "sk-test",
+            "gpt-test",
+            "https://example.invalid",
+        );
+        Arc::new(
+            Orchestrator::<MemFs, BlockingHttpAdapter<SharedScriptHttp>, ImmediateTimer>::new(
+                Arc::new(MapAgentResolver::new()),
+                llm_config,
+                "/channel-router-test",
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn list_sessions_projects_router_bindings() {
+        let orchestrator = test_orchestrator();
+        let router = ChannelRouter::new(orchestrator, &web_registry()).unwrap();
+        let sid = router.new_session();
+        router.bind_session(sid, "web", "chat-1").unwrap();
+
+        let sessions = router.list_sessions();
+        assert_eq!(sessions.len(), 1);
+        let record = sessions.first().unwrap();
+        assert_eq!(record.id, sid);
+        assert_eq!(
+            record.binding.as_ref(),
+            Some(&SessionBinding::new("web", "chat-1"))
+        );
+    }
+
     #[test]
     fn unbound_inbound_does_not_create_session() {
         let registry = Registry::new();
         registry
             .register(Capability::channel(Arc::new(TestChannel)))
             .unwrap();
-        let orchestrator = Orchestrator::new(Arc::new(NeverFactory));
+        let orchestrator = test_orchestrator();
         let router = ChannelRouter::new(orchestrator, &registry).unwrap();
         let existing = router.new_session();
 
@@ -387,6 +457,7 @@ mod tests {
             chat_id: "chat".into(),
             sender_id: None,
             text: "hello".into(),
+            ..Default::default()
         }))
         .unwrap_err();
 

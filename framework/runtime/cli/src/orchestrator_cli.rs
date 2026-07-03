@@ -1,16 +1,14 @@
 //! Interactive chat CLI backed by the full [`Orchestrator`] (Layer 1).
 //!
-//! Unlike `generic-agent-chat` (which drives a single [`GenericAgent`]
-//! directly), this goes through the real orchestrator path: one session, a
-//! per-session agent graph built by [`FsAgentFactory`], replies routed back
-//! through the channel egress. The root is a `conversation` agent that can spawn
-//! `worker` subagents, so this exercises multi-agent spawning end to end.
+//! This goes through the real orchestrator path: one session, a per-session
+//! agent graph, and replies routed back through the channel egress. The root is
+//! a `conversation` agent that can spawn `worker` subagents, so this exercises
+//! multi-agent spawning end to end.
 //!
 //! Capabilities/skills come from each kind's compile-time manifest; the resolver
 //! is empty here (the built-in kinds declare no extra capabilities — agents still
-//! get their built-in control/spawn tools). Approval requests are surfaced as
-//! ordinary messages; this simple loop does not resolve them (matching the other
-//! CLIs).
+//! get their built-in control/spawn tools). Approval requests and replies flow as
+//! ordinary chat messages through the orchestrator.
 //!
 //! LLM config is read from `claw-core/.env.local`; memory is written to
 //! `claw-core/output/orchestrator-chat/`.
@@ -27,8 +25,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
 use claw_agent_cli::{load_env, make_llm_config, CliFs};
-use claw_core::agent::{FsAgentFactory, MapAgentResolver};
-use claw_core::{Orchestrator, SessionMessage};
+use claw_core::{DeliveryKind, MapAgentResolver, Orchestrator};
 use claw_interface::{RealHttp, TokioTimer};
 
 const MEMORY_DIR: &str = concat!(
@@ -89,19 +86,17 @@ async fn main() {
     // Empty resolver: the built-in conversation/worker manifests declare no extra
     // capabilities, so no name->handler mapping is needed yet.
     let resolver = Arc::new(MapAgentResolver::new());
-    let factory = match FsAgentFactory::<CliFs, RealHttp, TokioTimer>::new(
+    let orchestrator = match Orchestrator::<CliFs, RealHttp, TokioTimer>::new(
         resolver,
         make_llm_config(),
         MEMORY_DIR,
     ) {
-        Ok(factory) => Arc::new(factory),
+        Ok(orchestrator) => Arc::new(orchestrator),
         Err(error) => {
-            eprintln!("failed to build agent factory: {error}");
+            eprintln!("failed to build orchestrator: {error}");
             std::process::exit(1);
         }
     };
-
-    let orchestrator = Orchestrator::new(factory);
     let session = orchestrator.session_create();
 
     eprintln!("Memory:  {MEMORY_DIR}");
@@ -112,7 +107,6 @@ async fn main() {
     eprintln!("Type your message and press Enter. Empty line or Ctrl-D to quit.\n");
 
     let stdin = io::stdin();
-    let mut turn: u64 = 0;
     loop {
         print!("> ");
         io::stdout().flush().expect("flush stdout");
@@ -127,12 +121,8 @@ async fn main() {
             break;
         }
 
-        turn += 1;
         let output = match orchestrator
-            .deliver(
-                session,
-                SessionMessage::new(input.to_string(), format!("m{turn}"), None),
-            )
+            .submit(session, input.to_string(), DeliveryKind::Append)
             .await
         {
             Ok(output) => output,
@@ -142,17 +132,11 @@ async fn main() {
             }
         };
 
-        if output.replies.is_empty() && output.approvals.is_empty() {
+        if output.replies.is_empty() {
             println!("\n(no reply)");
         }
         for reply in output.replies {
             println!("\n{}", reply.text);
-        }
-        for approval in output.approvals {
-            println!(
-                "\n[approval needed: {} {}] {}",
-                approval.agent, approval.approval, approval.summary
-            );
         }
         println!();
     }

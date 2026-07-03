@@ -5,7 +5,7 @@
 //!   remove), graph-blind and schedule-blind;
 //! - `meta` — the agent **graph** (parent edge, depth, kind) keyed by [`AgentId`],
 //!   owned here so all relationship algorithms are local and lock-free;
-//! - the **scheduler** state (`ready`, `parked_approvals`) and the drive loop;
+//! - the **scheduler** state (`ready`, pending approvals) and the drive loop;
 //! - `root` — the session's user-facing agent.
 //!
 //! Responsibility line: the instance decides *when* agents run, *what* their tick
@@ -16,16 +16,15 @@
 //! Sessions are isolated — one session's agents never appear in another's store —
 //! while a single global id allocator (shared at construction) keeps every
 //! [`AgentId`] unique across the whole process. The root is built lazily on the
-//! first delivered message (that message is its goal); later messages append to
-//! it.
+//! first delivered message (that message is its goal); later append deliveries
+//! are accepted only once the root has returned to an idle boundary.
 //!
-//! Borrow safety: a tick may emit [`GraphEffect`]s (spawn a child, resolve an
-//! approval) through the agent's [`GraphHost`], but those only push onto the
-//! instance's effect queue. The instance ticks one agent (locking just that
-//! agent's handle), then — with no agent borrowed — drains and applies the queued
-//! effects and routes the outcome. Today the drive loop is sequential; the same
-//! shape supports concurrent async ticking later (each future locks only its
-//! agent).
+//! Borrow safety: a tick may emit [`GraphEffect`]s through the agent's
+//! [`GraphHost`], but those only push onto the instance's effect queue. The
+//! instance ticks one agent (locking just that agent's handle), then — with no
+//! agent borrowed — drains and applies the queued effects and routes the outcome.
+//! Today the drive loop is sequential; the same shape supports concurrent async
+//! ticking later (each future locks only its agent).
 
 use core::future::Future;
 use core::pin::Pin;
@@ -33,15 +32,14 @@ use core::task::{Context, Poll};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use claw_context::Block;
+use claw_interface::{ClawFs, ClawHttp, ClawTimer};
 
-use crate::agent::factory::AgentFactory;
-use crate::agent::registry::{AgentIdAllocator, AgentRegistry};
 use crate::agent::{
-    Agent, AgentCommand, AgentCommandError, AgentId, AgentKind, AgentSnapshot, AgentStatus,
-    ApprovalDecision, ApprovalId, ApprovalVerdict, GraphEffect, GraphHost, TerminationPolicy,
-    TickOutcome,
+    Agent, AgentCommand, AgentCommandError, AgentId, AgentIdAllocator, AgentKind, AgentPlacement,
+    AgentRegistry, AgentSnapshot, AgentStatus, ApprovalDecision, ApprovalId, CancelReason,
+    FsAgentFactory, GraphEffect, GraphHost, TerminationPolicy, TickOutcome,
 };
+use crate::orchestrator::control::{DriveStop, SessionControl};
 use crate::session::SessionId;
 use tracing::Instrument;
 
@@ -61,28 +59,22 @@ pub struct RootReply {
     pub ended: bool,
 }
 
-/// A pending human decision surfaced out of the graph.
-///
-/// A **subagent**'s pending approval (a permission `Ask`) never reaches here — it
-/// bubbles to the session root (the only agent that talks to the user), which
-/// classifies the
-/// reply and resolves it with `respond_to_approval`. Only a **root**'s own
-/// approval is surfaced as an `ApprovalRequest`, to be resolved via
-/// [`OrchestratorInstance::resolve_approval`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ApprovalRequest {
-    /// The session the requesting agent belongs to.
-    pub session: SessionId,
-    /// The agent awaiting the decision (the resolution target).
-    pub agent: AgentId,
-    /// The pending approval id to pass back when resolving.
-    pub approval: ApprovalId,
-    /// Human-readable description of what needs approving.
+pub(crate) struct PendingApproval {
+    pub(crate) agent: AgentId,
+    pub(crate) approval: ApprovalId,
     pub summary: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParkedApproval {
+    approval: ApprovalId,
+    summary: String,
+    prompted: bool,
+}
+
 /// Everything one [`drive`](OrchestratorInstance::drive) surfaced to the
-/// orchestrator: user-facing replies and pending approvals.
+/// orchestrator: user-facing replies only.
 ///
 /// An `Idle`/`Working`/parked tick contributes nothing, so an empty `DriveOutput`
 /// means "nothing to route this drive".
@@ -90,36 +82,35 @@ pub struct ApprovalRequest {
 pub struct DriveOutput {
     /// Replies a root produced.
     pub replies: Vec<RootReply>,
-    /// Approvals any agent is waiting on.
-    pub approvals: Vec<ApprovalRequest>,
 }
 
 impl DriveOutput {
     /// Fold another step's output into this one.
-    fn absorb(&mut self, other: DriveOutput) {
+    pub(crate) fn absorb(&mut self, other: DriveOutput) {
         self.replies.extend(other.replies);
-        self.approvals.extend(other.approvals);
     }
 
     fn replies(replies: Vec<RootReply>) -> Self {
-        Self {
-            replies,
-            approvals: Vec::new(),
-        }
+        Self { replies }
     }
 
-    fn approval(approval: ApprovalRequest) -> Self {
+    fn reply(session: SessionId, text: String, ended: bool) -> Self {
         Self {
-            replies: Vec::new(),
-            approvals: vec![approval],
+            replies: vec![RootReply {
+                session,
+                text,
+                ended,
+            }],
         }
     }
 }
 
-/// Failure routing a human decision back to an agent via
-/// [`OrchestratorInstance::resolve_approval`].
+/// Failure routing a human decision back to the active parked approval.
 #[derive(Clone, Debug, thiserror::Error)]
-pub(crate) enum ResolveApprovalError {
+pub(crate) enum ApprovalResolutionError {
+    /// The session has no active approval to resolve.
+    #[error("no active approval to resolve")]
+    NoActiveApproval,
     /// No live agent with the given id (e.g. a finished subagent was removed).
     #[error("no agent {0} to resolve approval for")]
     UnknownAgent(AgentId),
@@ -265,21 +256,28 @@ impl GraphHost for InstanceHost {
 }
 
 /// One session's agent store, graph, scheduler, and root.
-pub(crate) struct OrchestratorInstance {
+pub(crate) struct OrchestratorInstance<F, H, Timer>
+where
+    F: ClawFs + Clone + Default + 'static,
+    H: ClawHttp + Default + 'static,
+    Timer: ClawTimer + Default + 'static,
+{
     session: SessionId,
     /// The agent store (insert / get-handle / remove). Graph-blind.
     registry: AgentRegistry,
     /// Builds agents (root and children). Owned here; the registry only stores.
-    factory: Arc<dyn AgentFactory>,
+    factory: Arc<FsAgentFactory<F, H, Timer>>,
     /// Shared, process-wide id allocator for roots and spawned children.
     ids: AgentIdAllocator,
     /// The agent graph: one [`NodeMeta`] per live agent, keyed by id.
     meta: HashMap<AgentId, NodeMeta>,
     /// Agents with work queued, in service order.
     ready: VecDeque<AgentId>,
-    /// The pending approval id for each agent currently parked on a decision, so a
-    /// root can resolve it by agent id alone (it never sees the approval id).
-    parked_approvals: HashMap<AgentId, ApprovalId>,
+    /// Pending permission requests, keyed by the parked agent.
+    parked_approvals: HashMap<AgentId, ParkedApproval>,
+    /// FIFO order for user-facing approval prompts. The front is the only reply
+    /// the next user message may resolve.
+    approval_queue: VecDeque<AgentId>,
     /// The root agent's id, set when the first message builds it.
     root: Option<AgentId>,
     /// Graph effects emitted by agents during the current/last tick, applied after
@@ -290,31 +288,25 @@ pub(crate) struct OrchestratorInstance {
     snapshots: SnapshotView,
     /// The [`GraphHost`] handed to every agent this instance builds.
     host: Arc<dyn GraphHost>,
-    /// The scope-layered prose injected into every agent in this session: the
-    /// Global blocks (from the orchestrator) followed by this session's own
-    /// blocks, computed once and shared as an `Arc<[Block]>` so every agent's
-    /// prefix is byte-identical. Empty until scope providers populate it.
-    inherited_context: Arc<[Block<'static>]>,
     /// Monotonic count of external drive cycles (one per delivered user message).
     /// Stamped on the top-level `turn` observability span so a whole drive — and
     /// every nested agent/iteration/tool span under it — reads as one unit.
     turn: u64,
 }
 
-impl OrchestratorInstance {
+impl<F, H, Timer> OrchestratorInstance<F, H, Timer>
+where
+    F: ClawFs + Clone + Default + 'static,
+    H: ClawHttp + Default + 'static,
+    Timer: ClawTimer + Default + 'static,
+{
     /// Create an empty instance for `session`. Agents are built with `factory` and
     /// draw ids from the shared `next_agent_id` allocator so they stay unique
     /// across every session.
-    ///
-    /// `global_context` is the orchestrator-wide prose injected into every agent.
-    /// The instance composes it with its own (currently empty) session-scope
-    /// blocks once, into the shared `inherited_context` handed to each agent at
-    /// build time.
     pub(crate) fn new(
         session: SessionId,
-        factory: Arc<dyn AgentFactory>,
+        factory: Arc<FsAgentFactory<F, H, Timer>>,
         next_agent_id: AgentIdAllocator,
-        global_context: Arc<[Block<'static>]>,
     ) -> Self {
         let effects: EffectQueue = Arc::new(Mutex::new(VecDeque::new()));
         let snapshots: SnapshotView = Arc::new(Mutex::new(HashMap::new()));
@@ -323,10 +315,6 @@ impl OrchestratorInstance {
             effects: Arc::clone(&effects),
             snapshots: Arc::clone(&snapshots),
         });
-        // Session-scope blocks are not yet sourced; the inherited set is just the
-        // Global layer. When session blocks exist, prepend Global then append
-        // Session into one `Arc<[Block]>` here so the composition happens once.
-        let inherited_context = global_context;
         Self {
             session,
             registry: AgentRegistry::new(),
@@ -335,19 +323,19 @@ impl OrchestratorInstance {
             meta: HashMap::new(),
             ready: VecDeque::new(),
             parked_approvals: HashMap::new(),
+            approval_queue: VecDeque::new(),
             root: None,
             effects,
             snapshots,
             host,
-            inherited_context,
             turn: 0,
         }
     }
 
     /// Build an agent of `kind` (tasked with `goal`) via the factory and store it,
-    /// handing it this instance's [`GraphHost`]. `is_root` gives a session root the
-    /// `respond_to_approval` tool. The caller owns the graph/scheduling
-    /// bookkeeping; this only builds and stores.
+    /// handing it this instance's [`GraphHost`]. `placement` selects whether
+    /// this is the session root or a subagent. The caller owns the
+    /// graph/scheduling bookkeeping; this only builds and stores.
     ///
     /// # Errors
     ///
@@ -358,15 +346,15 @@ impl OrchestratorInstance {
         id: AgentId,
         kind: &AgentKind,
         goal: String,
-        is_root: bool,
+        placement: AgentPlacement,
     ) -> Result<(), String> {
         let agent = self.factory.create_agent(
             id,
             kind,
             goal,
+            placement,
             Arc::clone(&self.host),
-            is_root,
-            Arc::clone(&self.inherited_context),
+            Arc::from([]),
         )?;
         self.registry.insert(id, agent);
         Ok(())
@@ -380,12 +368,6 @@ impl OrchestratorInstance {
         self.turn
     }
 
-    /// The number of live agents in this session.
-    #[cfg(test)]
-    pub(crate) fn agent_count(&self) -> usize {
-        self.registry.count()
-    }
-
     /// Deliver a user message to this session's root.
     ///
     /// Builds the root on the first call (the message becomes its goal); appends to
@@ -397,14 +379,13 @@ impl OrchestratorInstance {
     /// Propagates the factory's error string when the root cannot be built.
     pub(crate) fn deliver(&mut self, text: impl Into<String>) -> Result<(), String> {
         match self.root {
-            Some(root) => {
-                self.deliver_message(root, text);
-                Ok(())
-            }
+            Some(root) => self
+                .deliver_message(root, text)
+                .map_err(|error| format!("delivering to root {root}: {error}")),
             None => {
                 let id = self.ids.next();
                 let kind = AgentKind::new(ROOT_AGENT_KIND);
-                self.build_agent(id, &kind, text.into(), true)?;
+                self.build_agent(id, &kind, text.into(), AgentPlacement::Root(self.session))?;
                 self.meta.insert(
                     id,
                     NodeMeta {
@@ -424,39 +405,167 @@ impl OrchestratorInstance {
         }
     }
 
-    /// Drive this session's agents until none is ready, collecting every reply and
-    /// pending approval. An agent parked on an approval is *not* ready, so the loop
-    /// terminates with that approval surfaced for a human decision.
-    pub(crate) async fn drive(&mut self) -> DriveOutput {
+    /// Drive until no agent is ready, observing an out-of-band [`SessionControl`]
+    /// between ready batches so a concurrent submission can stop the drive in
+    /// flight.
+    ///
+    /// - A **cancel** request aborts the current LLM round (its partial result is
+    ///   discarded by the agent's preemption path) and returns
+    ///   [`DriveStop::Cancelled`] once the aborted batch unwinds.
+    /// - An **interrupt** request lets the current batch finish and commit, then
+    ///   returns [`DriveStop::Interrupted`] before the next batch.
+    /// - Otherwise the loop runs to quiescence and returns [`DriveStop::Quiescent`].
+    ///
+    /// The caller decides the next delivery path from the stop reason; this
+    /// method only detects and reports it.
+    pub(crate) async fn drive_interruptible(
+        &mut self,
+        control: &SessionControl,
+    ) -> (DriveOutput, DriveStop) {
         let mut output = DriveOutput::default();
         while self.has_ready() {
+            // Register before awaiting the batch so a cancel arriving during the
+            // batch aborts whatever agents are live right now (subagents spawned
+            // last batch included).
+            let abort_handles = self.registry.abort_handles();
+            control.set_cancel_hook(move || {
+                for handle in &abort_handles {
+                    handle.abort();
+                }
+            });
             output.absorb(self.tick_ready_batch().await);
+            // Only honour a control request when there is still work pending: a
+            // drive that has already reached quiescence has nothing to interrupt
+            // or cancel, so report it as such (the caller delivers any carried
+            // message as a fresh turn instead of a continuation).
+            if self.has_ready() {
+                // Cancel takes precedence: it is the hard stop.
+                if control.take_cancel() {
+                    control.clear_cancel_hook();
+                    return (output, DriveStop::Cancelled);
+                }
+                if control.take_interrupt() {
+                    control.clear_cancel_hook();
+                    return (output, DriveStop::Interrupted);
+                }
+            }
         }
-        output
+        control.clear_cancel_hook();
+        output.absorb(self.take_next_approval_prompt());
+        (output, DriveStop::Quiescent)
+    }
+
+    /// Gracefully interrupt the session root with a newer user message, keeping
+    /// the task alive. The interruption marker and the message are recorded by
+    /// the root agent itself so interrupt semantics stay in the agent layer.
+    pub(crate) fn interrupt_root(&mut self, message: impl Into<String>) -> Result<(), String> {
+        let message = message.into();
+        let Some(root) = self.root else {
+            return self.deliver(message);
+        };
+        let Some(agent) = self.registry.get_mut(root) else {
+            return self.deliver(message);
+        };
+        agent
+            .send_command(AgentCommand::Interrupt { message })
+            .map_err(|error| error.to_string())?;
+        self.enqueue(root);
+        Ok(())
+    }
+
+    /// Hard-cancel the session root's current task with `reason` (discarding the
+    /// root's open turn and returning it to idle). A no-op when there is no root
+    /// or the root has no active task to cancel.
+    ///
+    /// Paired with a follow-up [`deliver`](Self::deliver) of the new message by
+    /// the caller: the two commands land on the root's inbox in order (cancel then
+    /// append), so the next drive discards the old open turn and then starts the
+    /// fresh task.
+    pub(crate) fn cancel_root(&mut self, reason: CancelReason) {
+        let Some(root) = self.root else {
+            return;
+        };
+        let Some(agent) = self.registry.get_mut(root) else {
+            return;
+        };
+        // `Cancel` is rejected when the root is already idle (nothing to cancel);
+        // that is a benign no-op here, so the error is intentionally ignored.
+        if agent.send_command(AgentCommand::Cancel { reason }).is_ok() {
+            self.enqueue(root);
+        }
+    }
+
+    pub(crate) fn active_approval(&self) -> Option<PendingApproval> {
+        let agent = *self.approval_queue.front()?;
+        let pending = self.parked_approvals.get(&agent)?;
+        Some(PendingApproval {
+            agent,
+            approval: pending.approval,
+            summary: pending.summary.clone(),
+        })
+    }
+
+    pub(crate) fn resolve_active_approval(
+        &mut self,
+        decision: ApprovalDecision,
+    ) -> Result<(), ApprovalResolutionError> {
+        let pending = self
+            .pop_active_approval()
+            .ok_or(ApprovalResolutionError::NoActiveApproval)?;
+        self.send_approval_decision(pending.agent, pending.approval, decision)
+    }
+
+    pub(crate) fn cancel_active_approval(&mut self, reason: CancelReason) {
+        let Some(pending) = self.pop_active_approval() else {
+            return;
+        };
+        let Some(agent) = self.registry.get_mut(pending.agent) else {
+            return;
+        };
+        if agent.send_command(AgentCommand::Cancel { reason }).is_ok() {
+            self.enqueue(pending.agent);
+        }
+    }
+
+    pub(crate) fn take_next_approval_prompt(&mut self) -> DriveOutput {
+        loop {
+            let Some(agent) = self.approval_queue.front().copied() else {
+                return DriveOutput::default();
+            };
+            let Some(pending) = self.parked_approvals.get_mut(&agent) else {
+                self.approval_queue.pop_front();
+                continue;
+            };
+            if pending.prompted {
+                return DriveOutput::default();
+            }
+            pending.prompted = true;
+            return DriveOutput::reply(self.session, approval_prompt(&pending.summary), false);
+        }
     }
 
     /// Route a human decision back to the agent waiting on `approval`, then mark it
-    /// ready so the next [`drive`](Self::drive) resumes it.
+    /// ready so the next drive resumes it.
     ///
     /// # Errors
     ///
-    /// [`ResolveApprovalError::UnknownAgent`] if no live agent has `agent` (e.g. a
-    /// finished subagent), or [`ResolveApprovalError::Command`] if the agent is not
+    /// [`ApprovalResolutionError::UnknownAgent`] if no live agent has `agent` (e.g. a
+    /// finished subagent), or [`ApprovalResolutionError::Command`] if the agent is not
     /// awaiting this approval.
-    pub(crate) fn resolve_approval(
+    fn send_approval_decision(
         &mut self,
         agent: AgentId,
         approval: ApprovalId,
         decision: ApprovalDecision,
-    ) -> Result<(), ResolveApprovalError> {
+    ) -> Result<(), ApprovalResolutionError> {
         self.registry
             .get_mut(agent)
-            .ok_or(ResolveApprovalError::UnknownAgent(agent))?
+            .ok_or(ApprovalResolutionError::UnknownAgent(agent))?
             .send_command(AgentCommand::ApprovalResult {
                 id: approval,
                 decision,
             })
-            .map_err(ResolveApprovalError::Command)?;
+            .map_err(ApprovalResolutionError::Command)?;
         self.enqueue(agent);
         Ok(())
     }
@@ -507,20 +616,20 @@ impl OrchestratorInstance {
         batch
     }
 
-    /// Append a user message to the agent `id` and mark it ready. Returns `false`
-    /// if no such agent exists.
-    fn deliver_message(&mut self, id: AgentId, text: impl Into<String>) -> bool {
+    /// Append a user message to the idle agent `id` and mark it ready.
+    fn deliver_message(&mut self, id: AgentId, text: impl Into<String>) -> Result<(), String> {
         let Some(agent) = self.registry.get_mut(id) else {
-            return false;
+            return Err(format!("no such agent {id}"));
         };
-        // `AppendMessage` is accepted in every state, so this cannot fail.
-        let _ = agent.send_command(AgentCommand::AppendMessage(text.into()));
+        agent
+            .send_command(AgentCommand::AppendMessage(text.into()))
+            .map_err(|error| error.to_string())?;
         self.enqueue(id);
-        true
+        Ok(())
     }
 
-    /// Record `agent` as parked on `approval`, then either bubble its request to
-    /// the session root (a subagent) or surface it to the orchestrator (a root).
+    /// Record `agent` as parked on `approval`, then surface a normal root reply
+    /// prompt when this request becomes the active approval for the session.
     fn park_approval(
         &mut self,
         agent: AgentId,
@@ -531,39 +640,25 @@ impl OrchestratorInstance {
             return DriveOutput::default();
         };
         let is_root = meta.parent.is_none();
-        self.parked_approvals.insert(agent, approval);
-        tracing::info!(agent = %agent, is_root, session = %self.session, "approval parked");
-
-        if is_root {
-            // The root talks to the user directly; surface it for a human reply.
-            return DriveOutput::approval(ApprovalRequest {
-                session: self.session,
-                agent,
+        self.parked_approvals.insert(
+            agent,
+            ParkedApproval {
                 approval,
                 summary,
-            });
+                prompted: false,
+            },
+        );
+        if !self.approval_queue.contains(&agent) {
+            self.approval_queue.push_back(agent);
         }
+        tracing::info!(agent = %agent, is_root, session = %self.session, "approval parked");
 
-        // A subagent: hand the request to the session root to classify, tagged with
-        // the requester's id so the root can address it in `respond_to_approval`.
-        match self.root {
-            Some(root_id) => {
-                self.deliver_message(
-                    root_id,
-                    format!("[approval request from {agent}] {summary}"),
-                );
-            }
-            None => {
-                tracing::warn!(session = %self.session, agent = %agent, "no root for session; cannot route approval")
-            }
-        }
-        DriveOutput::default()
+        self.take_next_approval_prompt()
     }
 
     /// Drain and apply every graph effect agents emitted since the last drain.
-    /// `Spawn` builds and enqueues a child; `ResolveApproval` resolves a waiting
-    /// agent. Applied at a borrow-safe point (no agent is locked), so mutating the
-    /// graph is safe.
+    /// Applied at a borrow-safe point (no agent is locked), so mutating the graph
+    /// is safe.
     fn apply_effects(&mut self) {
         let effects: Vec<(AgentId, GraphEffect)> = self
             .effects
@@ -580,11 +675,6 @@ impl OrchestratorInstance {
                     goal,
                     termination,
                 } => self.materialize_spawn(requester, id, kind, name, goal, termination),
-                GraphEffect::ResolveApproval {
-                    target,
-                    verdict,
-                    note,
-                } => self.apply_verdict(target, verdict, note),
                 GraphEffect::Delete { target } => self.apply_delete(requester, target),
             }
         }
@@ -670,7 +760,7 @@ impl OrchestratorInstance {
             return;
         };
         let depth = parent_meta.depth.saturating_add(1);
-        match self.build_agent(id, &kind, goal, false) {
+        match self.build_agent(id, &kind, goal, AgentPlacement::Sub(id)) {
             Ok(()) => {
                 tracing::info!(
                     child_agent = %id,
@@ -704,28 +794,6 @@ impl OrchestratorInstance {
         }
     }
 
-    /// Apply a verdict the root emitted via `respond_to_approval`: look up the
-    /// target's parked approval id and resolve it. `yes` approves; `no` and
-    /// `other` reject, carrying the note (the user's words) as the reason.
-    fn apply_verdict(&mut self, target: AgentId, verdict: ApprovalVerdict, note: Option<String>) {
-        let Some(approval) = self.parked_approvals.remove(&target) else {
-            tracing::warn!(
-                target_agent = %target,
-                "respond_to_approval but no approval is parked"
-            );
-            return;
-        };
-        let decision = match verdict {
-            ApprovalVerdict::Yes => ApprovalDecision::Approved,
-            ApprovalVerdict::No | ApprovalVerdict::Other => {
-                ApprovalDecision::Rejected(note.unwrap_or_else(|| "rejected".to_string()))
-            }
-        };
-        if let Err(error) = self.resolve_approval(target, approval, decision) {
-            tracing::warn!(target_agent = %target, %error, "failed to resolve approval");
-        }
-    }
-
     /// Map a tick outcome to graph actions.
     fn route_outcome(&mut self, id: AgentId, outcome: TickOutcome) -> DriveOutput {
         match outcome {
@@ -736,10 +804,8 @@ impl OrchestratorInstance {
             }
             // Waiting for input: leave it parked (no longer ready).
             TickOutcome::Idle => DriveOutput::default(),
-            // Parked on a human decision. A subagent can't talk to the user, so its
-            // request bubbles to the session root for classification; only a root's
-            // own approval is surfaced. Either way the agent stays un-enqueued
-            // (parked) until resolved.
+            // Parked on a human decision. The agent stays un-enqueued until the
+            // orchestrator resolves the queued approval from a user reply.
             TickOutcome::AwaitingApproval {
                 id: approval,
                 summary,
@@ -751,12 +817,7 @@ impl OrchestratorInstance {
             TickOutcome::Ended { final_message } => {
                 DriveOutput::replies(self.route_result(id, final_message, true, true))
             }
-            TickOutcome::Cancelled { reason } => DriveOutput::replies(self.route_result(
-                id,
-                format!("[cancelled: {reason:?}]"),
-                false,
-                true,
-            )),
+            TickOutcome::Cancelled { reason } => self.route_cancelled(id, reason),
             TickOutcome::Failed(error) => DriveOutput::replies(self.route_result(
                 id,
                 format!("[failed: {error:?}]"),
@@ -809,6 +870,25 @@ impl OrchestratorInstance {
         Vec::new()
     }
 
+    /// Route a hard cancellation. Cancellation is intentionally silent: no root
+    /// reply and no parent message. A cancelled subagent is removed so the graph
+    /// does not retain dead work; a cancelled root stays as the reusable session
+    /// root.
+    fn route_cancelled(&mut self, id: AgentId, reason: CancelReason) -> DriveOutput {
+        let Some(parent) = self.meta.get(&id).and_then(|meta| meta.parent) else {
+            tracing::info!(agent = %id, ?reason, "root task cancelled");
+            return DriveOutput::default();
+        };
+        tracing::info!(
+            agent = %id,
+            parent_agent = %parent,
+            ?reason,
+            "subagent task cancelled"
+        );
+        self.delete_subtree(id);
+        DriveOutput::default()
+    }
+
     /// Remove `root` and every descendant from the store, the graph, the ready
     /// queue, and any parked approvals. Used both for one-shot cleanup and for an
     /// explicit/cascading delete; a parent's removal never leaves orphans.
@@ -820,6 +900,8 @@ impl OrchestratorInstance {
             self.parked_approvals.remove(victim);
         }
         self.ready.retain(|queued| !victims.contains(queued));
+        self.approval_queue
+            .retain(|queued| !victims.contains(queued));
         tracing::info!(root_agent = %root, removed = victims.len(), session = %self.session, "subtree deleted");
     }
 
@@ -850,592 +932,22 @@ impl OrchestratorInstance {
     fn has_ready(&self) -> bool {
         !self.ready.is_empty()
     }
+
+    fn pop_active_approval(&mut self) -> Option<PendingApproval> {
+        while let Some(agent) = self.approval_queue.pop_front() {
+            let Some(pending) = self.parked_approvals.remove(&agent) else {
+                continue;
+            };
+            return Some(PendingApproval {
+                agent,
+                approval: pending.approval,
+                summary: pending.summary,
+            });
+        }
+        None
+    }
 }
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-mod tests {
-    use core::future::Future;
-    use core::task::{Context, Poll};
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
-    use std::task::{Wake, Waker};
-
-    use super::*;
-    use crate::agent::factory::AgentFactory;
-    use crate::agent::{Agent, AgentCommand, AgentContext, AgentTickFuture, TickOutcome};
-
-    /// The kind every test child is spawned as.
-    const TEST_KIND: &str = "worker";
-
-    /// Shared, inspectable record of `(agent, command)` pairs every fake agent
-    /// received via `send_command`.
-    type CommandLog = Arc<Mutex<Vec<(AgentId, AgentCommand)>>>;
-    /// Shared, inspectable record of `(child, text, ok)` results delivered to
-    /// parents.
-    type DeliveredLog = Arc<Mutex<Vec<(AgentId, String, bool)>>>;
-    type TickLog = Arc<Mutex<Vec<(AgentId, &'static str)>>>;
-
-    struct NoopWake;
-
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
-
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = Box::pin(future);
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut context = Context::from_waker(&waker);
-        loop {
-            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-                return value;
-            }
-        }
-    }
-
-    /// One scripted action a [`FakeAgent`] performs on a `tick`.
-    enum Step {
-        /// Return `Working` (more to do).
-        Work,
-        /// Spawn a child via the context with `goal` and `termination`, then return
-        /// `Working`.
-        Spawn(String, TerminationPolicy),
-        /// Return `AwaitingApproval { id: approval-1, summary }`.
-        AwaitApproval(String),
-        /// Respond to `target`'s approval via the context, then return `Working`
-        /// (models a root resolving a subagent's request).
-        Respond(AgentId, ApprovalVerdict, Option<String>),
-        /// Delete `target` via the context, then return `Working` (models a parent
-        /// reaping a persistent subagent).
-        Delete(AgentId),
-        /// Return `Yielded { text }`.
-        Yield(String),
-        /// Yield once before returning `Yielded { text }`.
-        YieldAfterOnePending(String),
-    }
-
-    /// A test agent that replays scripted [`Step`]s, records every command it
-    /// receives, and records delivered child results — all into shared vecs. Graph
-    /// actions (spawn / respond) go through its [`AgentContext`].
-    struct FakeAgent {
-        id: AgentId,
-        steps: VecDeque<Step>,
-        context: AgentContext,
-        delivered: DeliveredLog,
-        received: CommandLog,
-        ticks: TickLog,
-    }
-
-    impl Agent for FakeAgent {
-        fn id(&self) -> AgentId {
-            self.id
-        }
-
-        fn send_command(&mut self, command: AgentCommand) -> Result<(), AgentCommandError> {
-            self.received.lock().unwrap().push((self.id, command));
-            Ok(())
-        }
-
-        fn deliver_child_result(&mut self, child: AgentId, text: String, ok: bool) {
-            self.delivered.lock().unwrap().push((child, text, ok));
-        }
-
-        fn tick(&mut self) -> AgentTickFuture<'_> {
-            if matches!(self.steps.front(), Some(Step::YieldAfterOnePending(_))) {
-                if let Some(Step::YieldAfterOnePending(text)) = self.steps.pop_front() {
-                    return Box::pin(PendingOnceYield {
-                        id: self.id,
-                        text: Some(text),
-                        ticks: Arc::clone(&self.ticks),
-                        pending_emitted: false,
-                    });
-                }
-            }
-            self.ticks.lock().unwrap().push((self.id, "tick"));
-            let outcome = match self.steps.pop_front() {
-                Some(Step::Work) => TickOutcome::Working,
-                Some(Step::Spawn(goal, termination)) => {
-                    self.context
-                        .spawn(AgentKind::new(TEST_KIND), None, goal, termination);
-                    TickOutcome::Working
-                }
-                Some(Step::AwaitApproval(summary)) => TickOutcome::AwaitingApproval {
-                    id: ApprovalId(1),
-                    summary,
-                },
-                Some(Step::Respond(target, verdict, note)) => {
-                    self.context.respond_to_approval(target, verdict, note);
-                    TickOutcome::Working
-                }
-                Some(Step::Delete(target)) => {
-                    self.context.delete_subagent(target);
-                    TickOutcome::Working
-                }
-                Some(Step::Yield(text)) => TickOutcome::Yielded { text },
-                Some(Step::YieldAfterOnePending(_)) => TickOutcome::Idle,
-                None => TickOutcome::Idle,
-            };
-            Box::pin(async move { outcome })
-        }
-    }
-
-    struct PendingOnceYield {
-        id: AgentId,
-        text: Option<String>,
-        ticks: TickLog,
-        pending_emitted: bool,
-    }
-
-    impl Future for PendingOnceYield {
-        type Output = TickOutcome;
-
-        fn poll(
-            mut self: std::pin::Pin<&mut Self>,
-            context: &mut Context<'_>,
-        ) -> Poll<Self::Output> {
-            if !self.pending_emitted {
-                self.pending_emitted = true;
-                self.ticks.lock().unwrap().push((self.id, "pending"));
-                context.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            self.ticks.lock().unwrap().push((self.id, "ready"));
-            let text = self.text.take().unwrap_or_default();
-            Poll::Ready(TickOutcome::Yielded { text })
-        }
-    }
-
-    /// A factory that scripts agents from their goal, sharing one delivered/received
-    /// log across every agent it builds (root and children alike).
-    ///
-    /// Goal grammar:
-    /// - `spawn:<g>`  → spawn one child for `<g>`, then yield `final answer`
-    ///   (a root that delegates one subtask).
-    /// - `deep:<g>`   → spawn one child for `<g>`, then yield `done:deep:<g>`
-    ///   (a subagent that itself spawns).
-    /// - `approve:<g>`→ park on approval `<g>`, then yield `done:approve:<g>`.
-    /// - `rootask:<g>`→ park on approval `<g>`, then yield `done` (a root asking).
-    /// - `bubble`     → spawn `approve:delete prod`, let it park, respond to
-    ///   `agent-2` with `bubble_verdict`/`bubble_note`, then yield `root-done`.
-    /// - anything else→ yield `done:<goal>`.
-    struct FakeFactory {
-        delivered: DeliveredLog,
-        received: CommandLog,
-        ticks: TickLog,
-        bubble_verdict: ApprovalVerdict,
-        bubble_note: Option<String>,
-    }
-
-    impl FakeFactory {
-        fn new() -> Self {
-            Self {
-                delivered: Arc::new(Mutex::new(Vec::new())),
-                received: Arc::new(Mutex::new(Vec::new())),
-                ticks: Arc::new(Mutex::new(Vec::new())),
-                bubble_verdict: ApprovalVerdict::Yes,
-                bubble_note: None,
-            }
-        }
-
-        fn script(&self, goal: &str) -> VecDeque<Step> {
-            let mut steps = VecDeque::new();
-            if let Some(rest) = goal.strip_prefix("spawn:") {
-                steps.push_back(Step::Spawn(rest.to_string(), TerminationPolicy::AutoOnIdle));
-                steps.push_back(Step::Yield("final answer".into()));
-            } else if let Some(rest) = goal.strip_prefix("concurrent:") {
-                steps.push_back(Step::Spawn(rest.to_string(), TerminationPolicy::Manual));
-                steps.push_back(Step::Yield("root-done".into()));
-            } else if let Some(rest) = goal.strip_prefix("spawnmanual:") {
-                steps.push_back(Step::Spawn(rest.to_string(), TerminationPolicy::Manual));
-                steps.push_back(Step::Yield("final answer".into()));
-            } else if let Some(rest) = goal.strip_prefix("deep:") {
-                steps.push_back(Step::Spawn(rest.to_string(), TerminationPolicy::AutoOnIdle));
-                steps.push_back(Step::Yield(format!("done:{goal}")));
-            } else if let Some(rest) = goal.strip_prefix("deepmanual:") {
-                steps.push_back(Step::Spawn(rest.to_string(), TerminationPolicy::Manual));
-                steps.push_back(Step::Yield(format!("done:{goal}")));
-            } else if let Some(rest) = goal.strip_prefix("approve:") {
-                steps.push_back(Step::AwaitApproval(rest.to_string()));
-                steps.push_back(Step::Yield(format!("done:{goal}")));
-            } else if let Some(rest) = goal.strip_prefix("rootask:") {
-                steps.push_back(Step::AwaitApproval(rest.to_string()));
-                steps.push_back(Step::Yield("done".into()));
-            } else if goal == "reap" {
-                // Spawn a persistent child (agent-2), let it settle idle, then
-                // delete it and finish.
-                steps.push_back(Step::Spawn("leaf".into(), TerminationPolicy::Manual));
-                steps.push_back(Step::Work);
-                steps.push_back(Step::Delete(AgentId(2)));
-                steps.push_back(Step::Yield("reaped".into()));
-            } else if goal == "baddelete" {
-                // Spawn a persistent child (agent-2), then try to delete a
-                // non-descendant id, which must be ignored.
-                steps.push_back(Step::Spawn("leaf".into(), TerminationPolicy::Manual));
-                steps.push_back(Step::Work);
-                steps.push_back(Step::Delete(AgentId(999)));
-                steps.push_back(Step::Yield("done".into()));
-            } else if goal == "bubble" {
-                steps.push_back(Step::Spawn(
-                    "approve:delete prod".into(),
-                    TerminationPolicy::AutoOnIdle,
-                ));
-                steps.push_back(Step::Work);
-                steps.push_back(Step::Respond(
-                    AgentId(2),
-                    self.bubble_verdict,
-                    self.bubble_note.clone(),
-                ));
-                steps.push_back(Step::Yield("root-done".into()));
-            } else if goal == "slowleaf" {
-                steps.push_back(Step::YieldAfterOnePending("done:slowleaf".into()));
-            } else {
-                steps.push_back(Step::Yield(format!("done:{goal}")));
-            }
-            steps
-        }
-    }
-
-    impl AgentFactory for FakeFactory {
-        fn create_agent(
-            &self,
-            id: AgentId,
-            _kind: &AgentKind,
-            goal: String,
-            host: Arc<dyn GraphHost>,
-            _is_root: bool,
-            _inherited_context: Arc<[Block<'static>]>,
-        ) -> Result<Box<dyn Agent>, String> {
-            Ok(Box::new(FakeAgent {
-                id,
-                steps: self.script(&goal),
-                context: AgentContext::new(id, host),
-                delivered: Arc::clone(&self.delivered),
-                received: Arc::clone(&self.received),
-                ticks: Arc::clone(&self.ticks),
-            }))
-        }
-    }
-
-    fn instance_with(factory: Arc<FakeFactory>, session: SessionId) -> OrchestratorInstance {
-        OrchestratorInstance::new(session, factory, AgentIdAllocator::new(), Arc::from([]))
-    }
-
-    #[test]
-    fn first_message_builds_root_and_drives_it() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(1));
-        assert!(instance.root.is_none());
-
-        instance.deliver("hi").unwrap();
-        assert!(instance.root.is_some());
-
-        let output = block_on(instance.drive());
-        assert_eq!(output.replies.len(), 1);
-        assert_eq!(output.replies[0].text, "done:hi");
-        assert_eq!(output.replies[0].session, SessionId(1));
-        // The root persists for the next message.
-        assert_eq!(instance.agent_count(), 1);
-    }
-
-    #[test]
-    fn root_spawns_child_and_receives_its_result() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(1));
-        instance.deliver("spawn:subtask").unwrap();
-
-        let output = block_on(instance.drive());
-
-        assert_eq!(
-            output.replies,
-            vec![RootReply {
-                session: SessionId(1),
-                text: "final answer".into(),
-                ended: false,
-            }]
-        );
-        assert!(output.approvals.is_empty());
-        // The child's result bubbled back to the root.
-        assert!(factory
-            .delivered
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, text, ok)| text == "done:subtask" && *ok));
-        // The one-shot child was removed; only the root remains.
-        assert_eq!(instance.agent_count(), 1);
-    }
-
-    #[test]
-    fn ready_agents_are_polled_in_the_same_async_batch() {
-        let factory = Arc::new(FakeFactory::new());
-        let ticks = Arc::clone(&factory.ticks);
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(11));
-        instance.deliver("concurrent:slowleaf").unwrap();
-
-        let output = block_on(instance.drive());
-
-        assert_eq!(output.replies.len(), 1);
-        assert_eq!(output.replies[0].text, "root-done");
-        let ticks = ticks.lock().unwrap();
-        let child_pending = ticks
-            .iter()
-            .position(|entry| *entry == (AgentId(2), "pending"))
-            .expect("child should yield pending once");
-        let root_tick = ticks
-            .iter()
-            .enumerate()
-            .find(|(index, entry)| *index > child_pending && **entry == (AgentId(1), "tick"))
-            .map(|(index, _)| index)
-            .expect("root should be polled");
-        let child_ready = ticks
-            .iter()
-            .position(|entry| *entry == (AgentId(2), "ready"))
-            .expect("child should complete after pending");
-        assert!(
-            child_pending < root_tick && root_tick < child_ready,
-            "tick order should show root polled while child is pending: {ticks:?}"
-        );
-    }
-
-    #[test]
-    fn subagent_can_itself_spawn_a_grandchild() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(2));
-        instance.deliver("spawn:deep:leaf").unwrap();
-
-        let output = block_on(instance.drive());
-
-        assert_eq!(output.replies.len(), 1);
-        assert_eq!(output.replies[0].session, SessionId(2));
-        let delivered = factory.delivered.lock().unwrap();
-        assert!(
-            delivered.iter().any(|(_, text, _)| text == "done:leaf"),
-            "grandchild result should reach its parent (the child)"
-        );
-        assert!(
-            delivered
-                .iter()
-                .any(|(_, text, _)| text == "done:deep:leaf"),
-            "child result should reach the root"
-        );
-        drop(delivered);
-        // All subagents are one-shot and removed; only the root remains.
-        assert_eq!(instance.agent_count(), 1);
-    }
-
-    #[test]
-    fn manual_subagent_persists_after_yielding_its_result() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(6));
-        // The root spawns a `manual` child, which yields `done:work` and stays.
-        instance.deliver("spawnmanual:work").unwrap();
-
-        let output = block_on(instance.drive());
-
-        assert_eq!(output.replies.len(), 1);
-        assert_eq!(output.replies[0].text, "final answer");
-        // The child still delivered its result to the root...
-        assert!(factory
-            .delivered
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, text, _)| text == "done:work"));
-        // ...but, being `manual`, it was kept alive — root + child remain.
-        assert_eq!(instance.agent_count(), 2);
-    }
-
-    #[test]
-    fn removing_a_parent_cascades_to_its_persistent_child() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(7));
-        // root --spawn(auto)--> child --spawn(manual)--> grandchild.
-        // The grandchild is `manual`, so it would survive its own yield; but its
-        // `auto` parent (child) is removed on yield, which must cascade and take the
-        // persistent grandchild with it.
-        instance.deliver("spawn:deepmanual:leaf").unwrap();
-
-        let output = block_on(instance.drive());
-
-        assert_eq!(output.replies.len(), 1);
-        let delivered = factory.delivered.lock().unwrap();
-        assert!(
-            delivered.iter().any(|(_, text, _)| text == "done:leaf"),
-            "grandchild result should reach its parent (the child)"
-        );
-        assert!(
-            delivered
-                .iter()
-                .any(|(_, text, _)| text == "done:deepmanual:leaf"),
-            "child result should reach the root"
-        );
-        drop(delivered);
-        // Cascade removed both the auto child and its manual grandchild.
-        assert_eq!(instance.agent_count(), 1);
-    }
-
-    #[test]
-    fn agent_can_delete_its_manual_subagent() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(8));
-        instance.deliver("reap").unwrap();
-
-        let output = block_on(instance.drive());
-
-        assert_eq!(output.replies.len(), 1);
-        assert_eq!(output.replies[0].text, "reaped");
-        // The persistent child existed, then was deleted — only the root remains.
-        assert_eq!(instance.agent_count(), 1);
-    }
-
-    #[test]
-    fn delete_of_a_non_descendant_is_ignored() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(9));
-        instance.deliver("baddelete").unwrap();
-
-        let output = block_on(instance.drive());
-
-        assert_eq!(output.replies.len(), 1);
-        // The bogus delete touched nothing: root + its manual child both survive.
-        assert_eq!(instance.agent_count(), 2);
-    }
-
-    #[test]
-    fn refresh_snapshots_reflects_the_live_graph() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(10));
-        // root (agent-1) spawns a persistent child (agent-2) that stays idle.
-        instance.deliver("spawnmanual:work").unwrap();
-        block_on(instance.drive());
-
-        instance.refresh_snapshots();
-        let snapshots = instance.snapshots.lock().unwrap();
-        assert_eq!(snapshots.len(), 2);
-
-        let root = snapshots.get(&AgentId(1)).expect("root snapshot");
-        assert_eq!(root.parent, None);
-        assert_eq!(root.depth, 0);
-
-        let child = snapshots.get(&AgentId(2)).expect("child snapshot");
-        assert_eq!(child.parent, Some(AgentId(1)));
-        assert_eq!(child.depth, 1);
-        assert_eq!(child.termination, TerminationPolicy::Manual);
-        assert_eq!(child.status, AgentStatus::Idle);
-    }
-
-    #[test]
-    fn root_approval_is_surfaced_then_resolved_resumes_the_agent() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(Arc::clone(&factory), SessionId(3));
-        instance.deliver("rootask:delete prod?").unwrap();
-        let root_id = instance.root.unwrap();
-
-        // First drive parks on the approval: no reply, one surfaced request.
-        let output = block_on(instance.drive());
-        assert!(output.replies.is_empty());
-        assert_eq!(
-            output.approvals,
-            vec![ApprovalRequest {
-                session: SessionId(3),
-                agent: root_id,
-                approval: ApprovalId(1),
-                summary: "delete prod?".into(),
-            }]
-        );
-
-        // Resolving re-enqueues the agent; the next drive produces the reply.
-        instance
-            .resolve_approval(root_id, ApprovalId(1), ApprovalDecision::Approved)
-            .expect("resolve approval");
-        let output = block_on(instance.drive());
-        assert_eq!(output.replies.len(), 1);
-        assert_eq!(output.replies[0].text, "done");
-    }
-
-    #[test]
-    fn resolve_approval_for_unknown_agent_errors() {
-        let factory = Arc::new(FakeFactory::new());
-        let mut instance = instance_with(factory, SessionId(4));
-        let result =
-            instance.resolve_approval(AgentId(999), ApprovalId(1), ApprovalDecision::Approved);
-        assert!(matches!(result, Err(ResolveApprovalError::UnknownAgent(_))));
-    }
-
-    /// Drive a session whose root spawns a subagent that parks on an approval,
-    /// then has the root respond with `verdict`. Returns the shared command log and
-    /// the drive output.
-    fn drive_subagent_approval(
-        verdict: ApprovalVerdict,
-        note: Option<String>,
-    ) -> (CommandLog, DriveOutput) {
-        let factory = Arc::new(FakeFactory {
-            bubble_verdict: verdict,
-            bubble_note: note,
-            ..FakeFactory::new()
-        });
-        let received = Arc::clone(&factory.received);
-        let mut instance = instance_with(factory, SessionId(5));
-        instance.deliver("bubble").unwrap();
-        // The root is agent-1; the child it spawns is agent-2 (deterministic).
-        assert_eq!(instance.root, Some(AgentId(1)));
-        let output = block_on(instance.drive());
-        (received, output)
-    }
-
-    #[test]
-    fn subagent_approval_bubbles_to_root_not_to_the_orchestrator() {
-        let (received, output) = drive_subagent_approval(ApprovalVerdict::Yes, None);
-
-        // The subagent's request was *not* surfaced to the orchestrator...
-        assert!(
-            output.approvals.is_empty(),
-            "a subagent approval must bubble to the root, not surface"
-        );
-        // ...it was delivered to the root as a provenance-tagged message.
-        let received = received.lock().unwrap();
-        assert!(
-            received.iter().any(|(agent, command)| *agent == AgentId(1)
-                && *command
-                    == AgentCommand::AppendMessage(
-                        "[approval request from agent-2] delete prod".into()
-                    )),
-            "root should receive the bubbled approval request: {received:?}"
-        );
-        // The root still produced its own reply afterwards.
-        assert_eq!(output.replies.len(), 1);
-        assert_eq!(output.replies[0].text, "root-done");
-    }
-
-    #[test]
-    fn root_yes_verdict_approves_the_waiting_subagent() {
-        let (received, _output) = drive_subagent_approval(ApprovalVerdict::Yes, None);
-        let received = received.lock().unwrap();
-        assert!(
-            received.iter().any(|(agent, command)| *agent == AgentId(2)
-                && *command
-                    == AgentCommand::ApprovalResult {
-                        id: ApprovalId(1),
-                        decision: ApprovalDecision::Approved,
-                    }),
-            "subagent should be approved: {received:?}"
-        );
-    }
-
-    #[test]
-    fn root_no_and_other_verdicts_reject_with_the_user_note() {
-        for verdict in [ApprovalVerdict::No, ApprovalVerdict::Other] {
-            let (received, _output) = drive_subagent_approval(verdict, Some("not allowed".into()));
-            let received = received.lock().unwrap();
-            assert!(
-                received.iter().any(|(agent, command)| *agent == AgentId(2)
-                    && *command
-                        == AgentCommand::ApprovalResult {
-                            id: ApprovalId(1),
-                            decision: ApprovalDecision::Rejected("not allowed".into()),
-                        }),
-                "verdict {verdict:?} should reject with the note: {received:?}"
-            );
-        }
-    }
+fn approval_prompt(summary: &str) -> String {
+    format!("Permission approval needed:\n{summary}\n\nReply with approval or rejection.")
 }

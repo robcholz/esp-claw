@@ -150,10 +150,8 @@ dependencies = [
  "claw-core",
  "claw-interface",
  "claw-log",
- "claw-memory",
  "dotenvy",
  "owo-colors",
- "serde_json",
  "tokio",
 ]
 
@@ -197,6 +195,7 @@ version = "0.1.0"
 dependencies = [
  "claw-interface",
  "claw-tool",
+ "serde_json",
  "thiserror",
 ]
 

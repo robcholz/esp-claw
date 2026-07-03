@@ -40,10 +40,9 @@ use std::task::{Wake, Waker};
 
 #[cfg(target_os = "espidf")]
 use claw_agent::{
-    init_tool_executor, AgentPersistenceConfig, AgentSystem, BackendKind, ClawApiConfig, SessionId,
-    SessionRecord,
+    AgentPersistenceConfig, AgentSystem, BackendKind, ClawApiConfig, SessionId, SessionRecord,
 };
-use claw_agent::{CapabilityError, ChannelRuntime, Registry};
+use claw_agent::{CapabilityError, CapabilityRole, ChannelRuntime, Registry, ToolInvocation};
 #[cfg(target_os = "espidf")]
 use claw_agent::{ChannelFuture, InboundMessage};
 #[cfg(target_os = "espidf")]
@@ -51,12 +50,15 @@ use claw_interface::{ClawThread, CoreAffinity, Priority, WorkerHandle};
 #[cfg(target_os = "espidf")]
 use claw_sys::{EspIdfFs, EspIdfHttp, EspIdfThread, EspIdfTimer};
 #[cfg(target_os = "espidf")]
-use claw_utils::{async_channel, AsyncReceiver, AsyncSender};
+use claw_utils::{async_channel, AsyncReceiver, AsyncRecv, AsyncSender};
 #[cfg(target_os = "espidf")]
-use core::{
-    ffi::{c_char, c_void, CStr},
-    ptr,
-};
+use core::ffi::c_void;
+use core::ffi::{c_char, CStr};
+#[cfg(target_os = "espidf")]
+use core::pin::Pin;
+use core::ptr;
+#[cfg(target_os = "espidf")]
+use std::collections::VecDeque;
 #[cfg(target_os = "espidf")]
 use std::ffi::CString;
 
@@ -74,6 +76,9 @@ pub use result::{ClawCapabilityErrorKind, ClawCapabilityResult};
 use crate::result::into_result;
 use crate::result::{from_result, guard};
 use crate::wrappers::{build_capability, build_group, build_inbound};
+
+#[cfg(target_os = "espidf")]
+type EspAgentSystem = AgentSystem<EspIdfFs, EspIdfHttp, EspIdfTimer>;
 
 struct NoopWake;
 
@@ -287,8 +292,8 @@ fn run_agent_executor(
 }
 
 #[cfg(target_os = "espidf")]
-fn build_agent_system(config: &AgentRuntimeConfig) -> Result<AgentSystem, CapabilityError> {
-    AgentSystem::new::<EspIdfFs, EspIdfHttp, EspIdfTimer>(
+fn build_agent_system(config: &AgentRuntimeConfig) -> Result<EspAgentSystem, CapabilityError> {
+    AgentSystem::<EspIdfFs, EspIdfHttp, EspIdfTimer>::new::<EspIdfThread>(
         config.llm.clone(),
         config.persistence.clone(),
         Arc::clone(&config.registry),
@@ -297,33 +302,179 @@ fn build_agent_system(config: &AgentRuntimeConfig) -> Result<AgentSystem, Capabi
 }
 
 #[cfg(target_os = "espidf")]
-async fn agent_worker_loop(system: AgentSystem, receiver: AsyncReceiver<RuntimeCommand>) {
-    while let Some(command) = receiver.recv().await {
-        match command {
-            RuntimeCommand::Inbound(message) => {
-                let _ = system.push_message(message).await;
+type InflightCommand = Pin<Box<dyn Future<Output = ()>>>;
+
+#[cfg(target_os = "espidf")]
+struct InflightOrCommand<'futures, 'recv> {
+    inflight: &'futures mut Vec<Option<InflightCommand>>,
+    recv: Option<AsyncRecv<'recv, RuntimeCommand>>,
+}
+
+#[cfg(target_os = "espidf")]
+enum RuntimeEvent {
+    InflightDone,
+    Command(Option<RuntimeCommand>),
+}
+
+#[cfg(target_os = "espidf")]
+impl Future for InflightOrCommand<'_, '_> {
+    type Output = RuntimeEvent;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // `InflightOrCommand` is `Unpin` (its fields are an exclusive vector
+        // borrow and an `Unpin` receiver future), so `get_mut` is sound.
+        let this = self.get_mut();
+        for slot in this.inflight.iter_mut() {
+            let Some(future) = slot else {
+                continue;
+            };
+            if future.as_mut().poll(context).is_ready() {
+                *slot = None;
+                return Poll::Ready(RuntimeEvent::InflightDone);
             }
-            RuntimeCommand::SessionCreate { reply } => {
-                let _ = reply.send(Ok(system.new_session()));
+        }
+        if let Some(recv) = &mut this.recv {
+            if let Poll::Ready(command) = Pin::new(recv).poll(context) {
+                return Poll::Ready(RuntimeEvent::Command(command));
             }
-            RuntimeCommand::SessionList { reply } => {
-                let _ = reply.send(Ok(system.list_sessions()));
-            }
-            RuntimeCommand::SessionBind {
+        }
+        Poll::Pending
+    }
+}
+
+#[cfg(target_os = "espidf")]
+fn start_inbound(system: &EspAgentSystem, message: InboundMessage) -> InflightCommand {
+    let system = system.clone();
+    Box::pin(async move {
+        let _ = system.push_message(message).await;
+    })
+}
+
+#[cfg(target_os = "espidf")]
+fn has_inflight(inflight: &[Option<InflightCommand>]) -> bool {
+    inflight.iter().any(Option::is_some)
+}
+
+#[cfg(target_os = "espidf")]
+fn compact_inflight(inflight: &mut Vec<Option<InflightCommand>>) {
+    inflight.retain(Option::is_some);
+}
+
+#[cfg(target_os = "espidf")]
+fn handle_worker_command(
+    system: &EspAgentSystem,
+    command: RuntimeCommand,
+    inflight: &mut Vec<Option<InflightCommand>>,
+    pending: &mut VecDeque<RuntimeCommand>,
+    defer_lifecycle: bool,
+) -> bool {
+    match command {
+        RuntimeCommand::Inbound(message) => {
+            inflight.push(Some(start_inbound(system, message)));
+            false
+        }
+        RuntimeCommand::Shutdown if defer_lifecycle => {
+            pending.push_back(RuntimeCommand::Shutdown);
+            false
+        }
+        RuntimeCommand::SessionCreate { reply } if defer_lifecycle => {
+            pending.push_back(RuntimeCommand::SessionCreate { reply });
+            false
+        }
+        RuntimeCommand::SessionList { reply } if defer_lifecycle => {
+            pending.push_back(RuntimeCommand::SessionList { reply });
+            false
+        }
+        RuntimeCommand::SessionBind {
+            session,
+            channel,
+            chat_id,
+            reply,
+        } if defer_lifecycle => {
+            pending.push_back(RuntimeCommand::SessionBind {
                 session,
                 channel,
                 chat_id,
                 reply,
-            } => {
-                let _ = reply.send(system.bind_session(session, &channel, &chat_id));
+            });
+            false
+        }
+        RuntimeCommand::SessionDelete { session, reply } if defer_lifecycle => {
+            pending.push_back(RuntimeCommand::SessionDelete { session, reply });
+            false
+        }
+        RuntimeCommand::SessionCreate { reply } => {
+            let _ = reply.send(Ok(system.new_session()));
+            false
+        }
+        RuntimeCommand::SessionList { reply } => {
+            let _ = reply.send(Ok(system.list_sessions()));
+            false
+        }
+        RuntimeCommand::SessionBind {
+            session,
+            channel,
+            chat_id,
+            reply,
+        } => {
+            let _ = reply.send(system.bind_session(session, &channel, &chat_id));
+            false
+        }
+        RuntimeCommand::SessionDelete { session, reply } => {
+            let _ = reply.send(system.delete_session(session));
+            false
+        }
+        RuntimeCommand::Shutdown => {
+            let _ = system.stop();
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "espidf")]
+async fn agent_worker_loop(system: EspAgentSystem, receiver: AsyncReceiver<RuntimeCommand>) {
+    // Lifecycle commands are deferred while message submissions are in flight.
+    // Inbound messages are always started immediately; the core orchestrator owns
+    // per-session append/interrupt/cancel sequencing.
+    let mut pending: VecDeque<RuntimeCommand> = VecDeque::new();
+    let mut inflight: Vec<Option<InflightCommand>> = Vec::new();
+    let mut receiver_open = true;
+    loop {
+        compact_inflight(&mut inflight);
+        if !has_inflight(&inflight) {
+            if let Some(command) = pending.pop_front() {
+                if handle_worker_command(&system, command, &mut inflight, &mut pending, false) {
+                    break;
+                }
+                continue;
             }
-            RuntimeCommand::SessionDelete { session, reply } => {
-                let _ = reply.send(system.delete_session(session));
-            }
-            RuntimeCommand::Shutdown => {
-                let _ = system.stop();
+            if !receiver_open {
                 break;
             }
+            match receiver.recv().await {
+                Some(command) => {
+                    if handle_worker_command(&system, command, &mut inflight, &mut pending, false) {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            continue;
+        }
+
+        let event = InflightOrCommand {
+            inflight: &mut inflight,
+            recv: receiver_open.then(|| receiver.recv()),
+        }
+        .await;
+        match event {
+            RuntimeEvent::InflightDone => {}
+            RuntimeEvent::Command(Some(command)) => {
+                if handle_worker_command(&system, command, &mut inflight, &mut pending, true) {
+                    break;
+                }
+            }
+            RuntimeEvent::Command(None) => receiver_open = false,
         }
     }
 }
@@ -485,7 +636,6 @@ unsafe fn agent_system_create_inner(
     let llm = build_llm_config(config)?;
     let persistence_dir = unsafe { required_string(config.persistence_dir)? };
     let persistence = AgentPersistenceConfig::new(&persistence_dir);
-    init_tool_executor(EspIdfThread).map_err(|error| CapabilityError::Failed(error.to_string()))?;
 
     let runtime_config = AgentRuntimeConfig {
         llm,
@@ -762,8 +912,15 @@ unsafe fn call_session_list_callback(
 ) -> Result<(), CapabilityError> {
     let session_id = CString::new(session.id.to_wire())
         .map_err(|_| CapabilityError::Failed("session id contains interior nul".to_string()))?;
-    let channel = optional_c_string(session.channel.as_deref(), "session channel")?;
-    let chat_id = optional_c_string(session.chat_id.as_deref(), "session chat id")?;
+    let binding = session.binding.as_ref();
+    let channel = optional_c_string(
+        binding.map(|binding| binding.channel.as_str()),
+        "session channel",
+    )?;
+    let chat_id = optional_c_string(
+        binding.map(|binding| binding.chat_id.as_str()),
+        "session chat id",
+    )?;
     let record = ClawAgentSessionRecord {
         session_id: session_id.as_ptr(),
         channel: channel.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
@@ -893,7 +1050,6 @@ fn validate_session_id_output_buffer(
 /// # Safety
 /// `buffer` must be writable for `capacity` bytes and `output_length` must be a
 /// valid out-pointer.
-#[cfg(target_os = "espidf")]
 unsafe fn copy_string_to_c_buffer(
     value: &str,
     buffer: *mut c_char,
@@ -965,6 +1121,112 @@ unsafe fn register_group_inner(
     let descriptor = group.as_ref().ok_or(CapabilityError::InvalidArg)?;
     let group = unsafe { build_group(descriptor)? };
     handle.registry.register_group(group)
+}
+
+/// Invoke a registered tool-role capability by name, synchronously.
+///
+/// This is the C-facing "call a capability by name and get its output" seam —
+/// the replacement for the old C `claw_cap_call`. It is used by non-agent
+/// callers (the event router `call_cap` / `run_script` / `send_message`
+/// actions and Lua `capability.call`) that need to run a capability directly
+/// rather than through the agent's tool loop.
+///
+/// Only **synchronous** tool capabilities are callable here — every
+/// C-registered tool is synchronous, so this covers all C capabilities.
+/// Async Rust-native tools return [`CLAW_CAPABILITY_FAILED`]; those are driven
+/// only by the agent's async tool runner.
+///
+/// On success the tool's output text is copied into `output_buffer` (NUL
+/// terminated), `*output_length` is set to the output byte length, and
+/// `*output_success` is set to the tool's own success flag. An unknown
+/// capability returns [`CLAW_CAPABILITY_NOT_FOUND`]; output that does not fit
+/// returns [`CLAW_CAPABILITY_FAILED`] with `*output_length` set to the required
+/// byte length.
+///
+/// # Safety
+/// `registry` must be a live registry handle. `cap_name` must be a valid
+/// NUL-terminated UTF-8 string. `arguments_json` must be null (treated as
+/// `"{}"`) or a valid NUL-terminated UTF-8 string. `output_buffer` must be
+/// writable for `output_capacity` bytes; `output_length` and `output_success`
+/// must be valid out-pointers.
+#[no_mangle]
+pub unsafe extern "C" fn claw_capability_invoke(
+    registry: *mut ClawCapabilityRegistry,
+    cap_name: *const c_char,
+    arguments_json: *const c_char,
+    output_buffer: *mut c_char,
+    output_capacity: usize,
+    output_length: *mut usize,
+    output_success: *mut bool,
+) -> ClawCapabilityResult {
+    guard(|| {
+        from_result(unsafe {
+            capability_invoke_inner(
+                registry,
+                cap_name,
+                arguments_json,
+                output_buffer,
+                output_capacity,
+                output_length,
+                output_success,
+            )
+        })
+    })
+}
+
+unsafe fn capability_invoke_inner(
+    registry: *mut ClawCapabilityRegistry,
+    cap_name: *const c_char,
+    arguments_json: *const c_char,
+    output_buffer: *mut c_char,
+    output_capacity: usize,
+    output_length: *mut usize,
+    output_success: *mut bool,
+) -> Result<(), CapabilityError> {
+    let handle = registry.as_ref().ok_or(CapabilityError::InvalidArg)?;
+    let success_out = output_success.as_mut().ok_or(CapabilityError::InvalidArg)?;
+    *success_out = false;
+
+    if cap_name.is_null() {
+        return Err(CapabilityError::InvalidArg);
+    }
+    let name = CStr::from_ptr(cap_name)
+        .to_str()
+        .map_err(|_| CapabilityError::InvalidArg)?;
+    if name.is_empty() {
+        return Err(CapabilityError::InvalidArg);
+    }
+    let arguments = if arguments_json.is_null() {
+        "{}"
+    } else {
+        CStr::from_ptr(arguments_json)
+            .to_str()
+            .map_err(|_| CapabilityError::InvalidArg)?
+    };
+
+    let tool = handle
+        .registry
+        .tool_capability(name)
+        .and_then(|capability| match capability.role().clone() {
+            CapabilityRole::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .ok_or(CapabilityError::NotFound)?;
+    let output = tool
+        .invoke(&ToolInvocation {
+            id: None,
+            name,
+            arguments_json: arguments,
+        })
+        .map_err(|error| CapabilityError::Failed(error.to_string()))?;
+
+    *success_out = output.ok;
+    copy_string_to_c_buffer(
+        &output.output,
+        output_buffer,
+        output_capacity,
+        output_length,
+    )
 }
 
 #[cfg(test)]
@@ -1065,6 +1327,63 @@ mod tests {
             .unwrap();
         assert_eq!(output.output, "echoed");
         assert!(output.ok);
+
+        unsafe { ClawCapabilityRegistry::drop_raw(handle) };
+    }
+
+    #[test]
+    fn invoke_by_name_runs_tool_and_copies_output() {
+        let registry = Arc::new(Registry::new());
+        let handle = ClawCapabilityRegistry::into_raw(Arc::clone(&registry));
+
+        let descriptor = tool_descriptor(c"echo".as_ptr(), c"{}".as_ptr(), Some(echo_execute));
+        assert_eq!(
+            unsafe { claw_capability_register(handle, &descriptor) }.kind,
+            ClawCapabilityErrorKind::Ok
+        );
+
+        let mut buffer = [0u8; 64];
+        let mut output_length: usize = 0;
+        let mut output_success = false;
+        let result = unsafe {
+            claw_capability_invoke(
+                handle,
+                c"echo".as_ptr(),
+                c"{}".as_ptr(),
+                buffer.as_mut_ptr().cast::<c_char>(),
+                buffer.len(),
+                &mut output_length,
+                &mut output_success,
+            )
+        };
+        assert_eq!(result.kind, ClawCapabilityErrorKind::Ok);
+        assert!(output_success);
+        assert_eq!(&buffer[..output_length], b"echoed");
+
+        unsafe { ClawCapabilityRegistry::drop_raw(handle) };
+    }
+
+    #[test]
+    fn invoke_unknown_capability_is_not_found() {
+        let registry = Arc::new(Registry::new());
+        let handle = ClawCapabilityRegistry::into_raw(Arc::clone(&registry));
+
+        let mut buffer = [0u8; 16];
+        let mut output_length: usize = 0;
+        let mut output_success = true;
+        let result = unsafe {
+            claw_capability_invoke(
+                handle,
+                c"missing".as_ptr(),
+                ptr::null(),
+                buffer.as_mut_ptr().cast::<c_char>(),
+                buffer.len(),
+                &mut output_length,
+                &mut output_success,
+            )
+        };
+        assert_eq!(result.kind, ClawCapabilityErrorKind::NotFound);
+        assert!(!output_success);
 
         unsafe { ClawCapabilityRegistry::drop_raw(handle) };
     }
