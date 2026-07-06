@@ -17,18 +17,17 @@ use claw_api::{BackendKind, ClawApiConfig};
 use claw_core::{DeliveryKind, DriveOutput, SessionId};
 use claw_interface::{ClawThread, CoreAffinity, Priority, WorkerHandle};
 use claw_sys::{EspIdfFs, EspIdfHttp, EspIdfThread, EspIdfTimer};
-use claw_utils::{async_channel, AsyncReceiver, AsyncRecv, AsyncSender};
-use serde_json::json;
+
+use async_channel::{Receiver, Sender};
+use futures_core::Stream;
 
 use crate::abi::{
-    ClawAgentConfig, ClawAgentInput, ClawAgentResponse, ClawCapCallContext, EspErr,
-    CLAW_AGENT_RESPONSE_STATUS_ERROR, CLAW_AGENT_RESPONSE_STATUS_OK, ESP_ERR_INVALID_ARG,
-    ESP_ERR_INVALID_STATE, ESP_ERR_TIMEOUT, ESP_FAIL, ESP_OK,
+    ClawAgentConfig, ClawAgentResponse, EspErr, CLAW_AGENT_RESPONSE_STATUS_ERROR,
+    CLAW_AGENT_RESPONSE_STATUS_OK, ESP_ERR_INVALID_ARG, ESP_ERR_INVALID_SIZE,
+    ESP_ERR_INVALID_STATE, ESP_ERR_NOT_FOUND, ESP_ERR_TIMEOUT, ESP_FAIL, ESP_OK,
 };
 use crate::executor;
-use crate::tool::{
-    call_capability, register_capability_tools, with_capability_context, CapabilityContextData,
-};
+use crate::tool::{register_capability_tools, with_capability_context, CapabilityContextData};
 
 type DeviceAgent = Rc<AgentSystem<EspIdfFs, EspIdfHttp, EspIdfTimer>>;
 type InflightSubmit = Pin<Box<dyn Future<Output = CompletedSubmit>>>;
@@ -48,7 +47,7 @@ struct RuntimeController {
     config: RuntimeConfig,
     responses: Arc<ResponseStore>,
     next_request_id: AtomicU32,
-    sender: Option<AsyncSender<RuntimeCommand>>,
+    sender: Option<Sender<RuntimeCommand>>,
     worker: Option<WorkerHandle>,
 }
 
@@ -68,11 +67,21 @@ impl ResponseStore {
         self.ready.notify_all();
     }
 
-    fn receive(&self, request_id: u32, timeout_ms: u32) -> Result<SubmitResponse, CabiError> {
+    fn receive(
+        &self,
+        session_id: u32,
+        request_id: u32,
+        timeout_ms: u32,
+    ) -> Result<SubmitResponse, CabiError> {
         let mut responses = self
             .responses
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(response) = responses.get(&request_id) {
+            if response.session_id != session_id {
+                return Err(CabiError::InvalidArgument);
+            }
+        }
         if let Some(response) = responses.remove(&request_id) {
             return Ok(response);
         }
@@ -92,6 +101,11 @@ impl ResponseStore {
             let remaining = deadline.duration_since(now);
             let (guard, timed_out) = wait_timeout(&self.ready, responses, remaining);
             responses = guard;
+            if let Some(response) = responses.get(&request_id) {
+                if response.session_id != session_id {
+                    return Err(CabiError::InvalidArgument);
+                }
+            }
             if let Some(response) = responses.remove(&request_id) {
                 return Ok(response);
             }
@@ -116,24 +130,14 @@ fn wait_timeout<'a>(
     }
 }
 
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct RouteKey {
-    channel: String,
-    chat_id: String,
-}
-
 #[derive(Clone, Debug)]
 struct SubmitInput {
     text: String,
-    source_cap: Option<String>,
-    source_channel: Option<String>,
-    source_chat_id: Option<String>,
-    target_channel: Option<String>,
-    target_chat_id: Option<String>,
 }
 
 struct SubmitResponse {
     request_id: u32,
+    session_id: u32,
     status: ResponseStatus,
     text: String,
     error_message: String,
@@ -152,15 +156,24 @@ struct CompletedSubmit {
 struct RuntimeState {
     agent: DeviceAgent,
     responses: Arc<ResponseStore>,
-    routes: HashMap<RouteKey, SessionId>,
-    default_session: Option<SessionId>,
 }
 
 enum RuntimeCommand {
     Submit {
         request_id: u32,
+        session: SessionId,
         input: SubmitInput,
         store_response: bool,
+        reply: mpsc::Sender<Result<(), CabiError>>,
+    },
+    CreateSession {
+        reply: mpsc::Sender<Result<SessionId, CabiError>>,
+    },
+    ListSessions {
+        reply: mpsc::Sender<Result<Vec<SessionId>, CabiError>>,
+    },
+    DeleteSession {
+        session: SessionId,
         reply: mpsc::Sender<Result<(), CabiError>>,
     },
     Stop {
@@ -198,34 +211,45 @@ pub extern "C" fn claw_agent_deinit() -> EspErr {
 }
 
 #[no_mangle]
-/// Submit one inbound message to the running agent.
+/// Submit one inbound message to an explicit numeric session.
 ///
 /// # Safety
 /// `input` must point to valid UTF-8 C strings for this call.
-pub unsafe extern "C" fn claw_agent_submit(
-    input: *const ClawAgentInput,
+pub unsafe extern "C" fn claw_agent_session_submit(
+    session_id: u32,
+    text: *const c_char,
     out_request_id: *mut u32,
 ) -> EspErr {
-    ffi_result(|| submit(input, out_request_id))
+    ffi_result(|| submit_session(session_id, text, out_request_id))
 }
 
 #[no_mangle]
-/// Capability entry point that submits one inbound message to the agent.
-///
-/// Matches `claw_cap_execute_fn`: reads `text` from `input_json` and routing
-/// fields from `ctx`, then schedules a fire-and-forget submit. On success the
-/// assigned request id is written to `output` as `request_id=<n>`.
+/// Create a new numeric session.
 ///
 /// # Safety
-/// `input_json` and `ctx` (including its string fields) must be valid for this
-/// call, and `output` must point to `output_size` writable bytes.
-pub unsafe extern "C" fn claw_agent_cap_execute(
-    input_json: *const c_char,
-    ctx: *const ClawCapCallContext,
-    output: *mut c_char,
-    output_size: usize,
+/// `out_session_id` must point to writable memory for one u32.
+pub unsafe extern "C" fn claw_agent_session_create(out_session_id: *mut u32) -> EspErr {
+    ffi_result(|| session_create(out_session_id))
+}
+
+#[no_mangle]
+/// List live numeric sessions.
+///
+/// # Safety
+/// `out_count` must point to writable memory for one usize. `out_session_ids`
+/// must be writable for `capacity` u32 values unless `capacity` is zero.
+pub unsafe extern "C" fn claw_agent_session_list(
+    out_session_ids: *mut u32,
+    capacity: usize,
+    out_count: *mut usize,
 ) -> EspErr {
-    ffi_result(|| cap_execute(input_json, ctx, output, output_size))
+    ffi_result(|| session_list(out_session_ids, capacity, out_count))
+}
+
+#[no_mangle]
+/// Delete a numeric session.
+pub extern "C" fn claw_agent_session_delete(session_id: u32) -> EspErr {
+    ffi_result(|| session_delete(session_id))
 }
 
 #[no_mangle]
@@ -233,20 +257,21 @@ pub unsafe extern "C" fn claw_agent_cap_execute(
 ///
 /// # Safety
 /// `out_response` must point to writable memory for one response.
-pub unsafe extern "C" fn claw_agent_receive(
+pub unsafe extern "C" fn claw_agent_session_receive(
+    session_id: u32,
     request_id: u32,
     out_response: *mut ClawAgentResponse,
     timeout_ms: u32,
 ) -> EspErr {
-    ffi_result(|| receive(request_id, out_response, timeout_ms))
+    ffi_result(|| receive(session_id, request_id, out_response, timeout_ms))
 }
 
 #[no_mangle]
-/// Release strings owned by a response returned from `claw_agent_receive`.
+/// Release strings owned by a response returned from `claw_agent_session_receive`.
 ///
 /// # Safety
-/// `response` must be null or a response returned by `claw_agent_receive`.
-pub unsafe extern "C" fn claw_agent_response_free(response: *mut ClawAgentResponse) {
+/// `response` must be null or a response returned by `claw_agent_session_receive`.
+pub unsafe extern "C" fn claw_agent_session_response_free(response: *mut ClawAgentResponse) {
     free_response(response);
 }
 
@@ -261,7 +286,22 @@ fn init(config: *const ClawAgentConfig) -> Result<(), CabiError> {
         required_string(config.base_url)?,
     );
     let persistence_dir = required_string(config.persistence_dir)?;
-    let persistence = AgentPersistenceConfig::new(&persistence_dir);
+    // Skill roots are scanned in priority order: writable DATA skills first, then
+    // read-only firmware skills. Both are optional; a missing/blank root is simply
+    // skipped so the agent still starts (with fewer skills).
+    let mut skill_roots = Vec::new();
+    for root in [
+        optional_string(config.skills_root_dir)?,
+        optional_string(config.system_skills_root_dir)?,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !root.trim().is_empty() {
+            skill_roots.push(root);
+        }
+    }
+    let persistence = AgentPersistenceConfig::new(&persistence_dir).with_skill_roots(skill_roots);
 
     let _guard = lock_runtime();
     if !RUNTIME.load(Ordering::Acquire).is_null() {
@@ -287,7 +327,7 @@ fn start() -> Result<(), CabiError> {
             return Ok(());
         }
 
-        let (sender, receiver) = async_channel();
+        let (sender, receiver) = async_channel::unbounded();
         let (ready_sender, ready_receiver) = mpsc::channel();
         let config = runtime.config.clone();
         let responses = Arc::clone(&runtime.responses);
@@ -347,16 +387,18 @@ fn deinit() -> Result<(), CabiError> {
     result
 }
 
-fn submit(input: *const ClawAgentInput, out_request_id: *mut u32) -> Result<(), CabiError> {
-    let input = unsafe { input.as_ref() }.ok_or(CabiError::InvalidArgument)?;
+fn submit_session(
+    session_id: u32,
+    text: *const c_char,
+    out_request_id: *mut u32,
+) -> Result<(), CabiError> {
+    if session_id == 0 {
+        return Err(CabiError::InvalidArgument);
+    }
     let request_id = submit_owned(
+        SessionId::new(session_id),
         SubmitInput {
-            text: required_string(input.text)?,
-            source_cap: optional_string(input.source_cap)?,
-            source_channel: optional_string(input.source_channel)?,
-            source_chat_id: optional_string(input.source_chat_id)?,
-            target_channel: optional_string(input.target_channel)?,
-            target_chat_id: optional_string(input.target_chat_id)?,
+            text: required_string(text)?,
         },
         !out_request_id.is_null(),
     )?;
@@ -366,62 +408,76 @@ fn submit(input: *const ClawAgentInput, out_request_id: *mut u32) -> Result<(), 
     Ok(())
 }
 
-fn cap_execute(
-    input_json: *const c_char,
-    ctx: *const ClawCapCallContext,
-    output: *mut c_char,
-    output_size: usize,
-) -> Result<(), CabiError> {
-    let ctx = unsafe { ctx.as_ref() };
-    let input = SubmitInput {
-        text: cap_input_text(input_json)?,
-        source_cap: ctx.and_then(|ctx| optional_string(ctx.source_cap).ok().flatten()),
-        source_channel: ctx.and_then(|ctx| optional_string(ctx.channel).ok().flatten()),
-        source_chat_id: ctx.and_then(|ctx| optional_string(ctx.chat_id).ok().flatten()),
-        target_channel: ctx.and_then(|ctx| optional_string(ctx.target_channel).ok().flatten()),
-        target_chat_id: ctx.and_then(|ctx| optional_string(ctx.target_chat_id).ok().flatten()),
-    };
-    let request_id = submit_owned(input, false)?;
-    write_cap_output(output, output_size, request_id);
+fn session_create(out_session_id: *mut u32) -> Result<(), CabiError> {
+    let out_session_id = unsafe { out_session_id.as_mut() }.ok_or(CabiError::InvalidArgument)?;
+    let sender = runtime_sender()?;
+    let (reply, receiver) = mpsc::channel();
+    sender
+        .try_send(RuntimeCommand::CreateSession { reply })
+        .map_err(|_| CabiError::InvalidState)?;
+    let session = receiver.recv().map_err(|_| CabiError::InvalidState)??;
+    *out_session_id = session.0;
     Ok(())
 }
 
-fn cap_input_text(input_json: *const c_char) -> Result<String, CabiError> {
-    let Some(raw) = optional_string(input_json)? else {
-        return Ok(String::new());
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
+fn session_list(
+    out_session_ids: *mut u32,
+    capacity: usize,
+    out_count: *mut usize,
+) -> Result<(), CabiError> {
+    let out_count = unsafe { out_count.as_mut() }.ok_or(CabiError::InvalidArgument)?;
+    if capacity > 0 && out_session_ids.is_null() {
+        return Err(CabiError::InvalidArgument);
     }
-    let value: serde_json::Value =
-        serde_json::from_str(trimmed).map_err(|_| CabiError::InvalidArgument)?;
-    Ok(value
-        .get("text")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_owned())
+
+    let sender = runtime_sender()?;
+    let (reply, receiver) = mpsc::channel();
+    sender
+        .try_send(RuntimeCommand::ListSessions { reply })
+        .map_err(|_| CabiError::InvalidState)?;
+    let sessions = receiver.recv().map_err(|_| CabiError::InvalidState)??;
+    *out_count = sessions.len();
+    if capacity < sessions.len() {
+        return Err(CabiError::InvalidSize);
+    }
+    if capacity == 0 {
+        return Ok(());
+    }
+
+    let out_session_ids = unsafe { core::slice::from_raw_parts_mut(out_session_ids, capacity) };
+    for (slot, session) in out_session_ids.iter_mut().zip(sessions) {
+        *slot = session.0;
+    }
+    Ok(())
 }
 
-fn write_cap_output(output: *mut c_char, output_size: usize, request_id: u32) {
-    if output.is_null() || output_size == 0 {
-        return;
+fn session_delete(session_id: u32) -> Result<(), CabiError> {
+    if session_id == 0 {
+        return Err(CabiError::InvalidArgument);
     }
-    let text = format!("request_id={request_id}");
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(output_size - 1);
-    unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast::<u8>(), len);
-        *output.add(len) = 0;
-    }
+
+    let sender = runtime_sender()?;
+    let (reply, receiver) = mpsc::channel();
+    sender
+        .try_send(RuntimeCommand::DeleteSession {
+            session: SessionId::new(session_id),
+            reply,
+        })
+        .map_err(|_| CabiError::InvalidState)?;
+    receiver.recv().map_err(|_| CabiError::InvalidState)?
 }
 
-fn submit_owned(input: SubmitInput, store_response: bool) -> Result<u32, CabiError> {
+fn submit_owned(
+    session: SessionId,
+    input: SubmitInput,
+    store_response: bool,
+) -> Result<u32, CabiError> {
     let (sender, request_id) = runtime_submit_sender()?;
     let (reply, receiver) = mpsc::channel();
     sender
-        .send(RuntimeCommand::Submit {
+        .try_send(RuntimeCommand::Submit {
             request_id,
+            session,
             input,
             store_response,
             reply,
@@ -432,22 +488,23 @@ fn submit_owned(input: SubmitInput, store_response: bool) -> Result<u32, CabiErr
 }
 
 fn receive(
+    session_id: u32,
     request_id: u32,
     out_response: *mut ClawAgentResponse,
     timeout_ms: u32,
 ) -> Result<(), CabiError> {
-    if request_id == 0 {
+    if session_id == 0 || request_id == 0 {
         return Err(CabiError::InvalidArgument);
     }
     let out_response = unsafe { out_response.as_mut() }.ok_or(CabiError::InvalidArgument)?;
-    let response = runtime_responses()?.receive(request_id, timeout_ms)?;
+    let response = runtime_responses()?.receive(session_id, request_id, timeout_ms)?;
     write_response(out_response, response)
 }
 
 fn run_worker(
     config: RuntimeConfig,
     responses: Arc<ResponseStore>,
-    receiver: AsyncReceiver<RuntimeCommand>,
+    receiver: Receiver<RuntimeCommand>,
     ready: mpsc::Sender<Result<(), CabiError>>,
 ) {
     executor::run(worker_loop(config, responses, receiver, ready));
@@ -456,9 +513,12 @@ fn run_worker(
 async fn worker_loop(
     config: RuntimeConfig,
     responses: Arc<ResponseStore>,
-    receiver: AsyncReceiver<RuntimeCommand>,
+    receiver: Receiver<RuntimeCommand>,
     ready: mpsc::Sender<Result<(), CabiError>>,
 ) {
+    // `async_channel::Receiver` is `!Unpin` (it holds a pinned event listener), so
+    // it must be pinned once before it can be polled as a `Stream` below.
+    let mut receiver = core::pin::pin!(receiver);
     let mut state = match RuntimeState::new(config, responses) {
         Ok(state) => state,
         Err(error) => {
@@ -489,7 +549,7 @@ async fn worker_loop(
             return;
         }
 
-        let recv = receiver_open.then(|| receiver.recv());
+        let recv = receiver_open.then(|| receiver.as_mut());
         match (WorkerPoll {
             inflight: &mut inflight,
             recv,
@@ -503,6 +563,7 @@ async fn worker_loop(
             }
             WorkerEvent::Command(Some(RuntimeCommand::Submit {
                 request_id,
+                session,
                 input,
                 store_response,
                 reply,
@@ -510,9 +571,35 @@ async fn worker_loop(
                 if stop_reply.is_some() {
                     let _ = reply.send(Err(CabiError::InvalidState));
                 } else if let Some(future) =
-                    state.start_submit(request_id, input, store_response, reply)
+                    state.start_submit(request_id, session, input, store_response, reply)
                 {
                     inflight.push_back(future);
+                }
+            }
+            WorkerEvent::Command(Some(RuntimeCommand::CreateSession { reply })) => {
+                if stop_reply.is_some() {
+                    let _ = reply.send(Err(CabiError::InvalidState));
+                } else {
+                    let _ = reply.send(Ok(state.agent.new_session()));
+                }
+            }
+            WorkerEvent::Command(Some(RuntimeCommand::ListSessions { reply })) => {
+                if stop_reply.is_some() {
+                    let _ = reply.send(Err(CabiError::InvalidState));
+                } else {
+                    let _ = reply.send(Ok(state.agent.list_sessions()));
+                }
+            }
+            WorkerEvent::Command(Some(RuntimeCommand::DeleteSession { session, reply })) => {
+                if stop_reply.is_some() {
+                    let _ = reply.send(Err(CabiError::InvalidState));
+                } else {
+                    let _ = reply.send(
+                        state
+                            .agent
+                            .delete_session(session)
+                            .map_err(|_| CabiError::NotFound),
+                    );
                 }
             }
             WorkerEvent::Command(Some(RuntimeCommand::Stop { reply })) => {
@@ -529,12 +616,7 @@ impl RuntimeState {
     fn new(config: RuntimeConfig, responses: Arc<ResponseStore>) -> Result<Self, CabiError> {
         let agent = Rc::new(AgentSystem::new(config.api, config.persistence)?);
         register_capability_tools(agent.tool_registry())?;
-        Ok(Self {
-            agent,
-            responses,
-            routes: HashMap::new(),
-            default_session: None,
-        })
+        Ok(Self { agent, responses })
     }
 
     fn start(&self) -> Result<(), CabiError> {
@@ -554,11 +636,12 @@ impl RuntimeState {
     fn start_submit(
         &mut self,
         request_id: u32,
+        session: SessionId,
         input: SubmitInput,
         store_response: bool,
         reply: mpsc::Sender<Result<(), CabiError>>,
     ) -> Option<InflightSubmit> {
-        match self.build_submit(request_id, input) {
+        match self.build_submit(request_id, session, input) {
             Ok(submit) => {
                 let _ = reply.send(Ok(()));
                 Some(Box::pin(
@@ -575,35 +658,21 @@ impl RuntimeState {
     fn build_submit(
         &mut self,
         request_id: u32,
+        session: SessionId,
         input: SubmitInput,
     ) -> Result<SubmitTask, CabiError> {
-        let capability_context = capability_context(request_id, &input);
-        let route = route_key(&input);
-        let session = match route.as_ref() {
-            Some(route) => match self.routes.get(route).copied() {
-                Some(session) => session,
-                None => {
-                    let session = self.agent.new_session();
-                    self.routes.insert(route.clone(), session);
-                    session
-                }
-            },
-            None => match self.default_session {
-                Some(session) => session,
-                None => {
-                    let session = self.agent.new_session();
-                    self.default_session = Some(session);
-                    session
-                }
-            },
+        if !self.agent.list_sessions().contains(&session) {
+            return Err(CabiError::NotFound);
+        }
+        let capability_context = CapabilityContextData {
+            request_id,
+            ..CapabilityContextData::default()
         };
-        let reply_route = reply_route(&input);
         Ok(SubmitTask {
             request_id,
             agent: Rc::clone(&self.agent),
             session,
             text: input.text,
-            reply_route,
             capability_context,
         })
     }
@@ -614,12 +683,12 @@ struct SubmitTask {
     agent: DeviceAgent,
     session: SessionId,
     text: String,
-    reply_route: Option<RouteKey>,
     capability_context: CapabilityContextData,
 }
 
 async fn run_submit(task: SubmitTask, store_response: bool) -> CompletedSubmit {
     let request_id = task.request_id;
+    let session_id = task.session.0;
     let context = task.capability_context.clone();
     let result: Result<String, CabiError> = with_capability_context(context, async move {
         let output = task
@@ -627,7 +696,6 @@ async fn run_submit(task: SubmitTask, store_response: bool) -> CompletedSubmit {
             .submit(task.session, task.text, DeliveryKind::Interrupt)
             .await?;
         let text = response_text(&output);
-        route_output(task.reply_route.as_ref(), &output, &task.capability_context)?;
         Ok(text)
     })
     .await;
@@ -636,12 +704,14 @@ async fn run_submit(task: SubmitTask, store_response: bool) -> CompletedSubmit {
         response: match result {
             Ok(text) => SubmitResponse {
                 request_id,
+                session_id,
                 status: ResponseStatus::Ok,
                 text,
                 error_message: String::new(),
             },
             Err(error) => SubmitResponse {
                 request_id,
+                session_id,
                 status: ResponseStatus::Error,
                 text: String::new(),
                 error_message: error.to_string(),
@@ -650,12 +720,12 @@ async fn run_submit(task: SubmitTask, store_response: bool) -> CompletedSubmit {
     }
 }
 
-struct WorkerPoll<'a, 'receiver> {
+struct WorkerPoll<'a> {
     inflight: &'a mut VecDeque<InflightSubmit>,
-    recv: Option<AsyncRecv<'receiver, RuntimeCommand>>,
+    recv: Option<Pin<&'a mut Receiver<RuntimeCommand>>>,
 }
 
-impl Future for WorkerPoll<'_, '_> {
+impl Future for WorkerPoll<'_> {
     type Output = WorkerEvent;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
@@ -670,16 +740,19 @@ impl Future for WorkerPoll<'_, '_> {
             self.inflight.push_back(future);
         }
 
+        // Poll the command `Receiver` as a `Stream`: `Some(cmd)` for a queued
+        // command, `None` once every sender has dropped (same "closed" signal the
+        // old channel gave).
         match self.recv.as_mut() {
-            Some(recv) => Pin::new(recv).poll(context).map(WorkerEvent::Command),
+            Some(receiver) => receiver.as_mut().poll_next(context).map(WorkerEvent::Command),
             None => Poll::Pending,
         }
     }
 }
 
-fn stop_worker(sender: AsyncSender<RuntimeCommand>, worker: WorkerHandle) -> Result<(), CabiError> {
+fn stop_worker(sender: Sender<RuntimeCommand>, worker: WorkerHandle) -> Result<(), CabiError> {
     let (reply, receiver) = mpsc::channel();
-    let result = match sender.send(RuntimeCommand::Stop { reply }) {
+    let result = match sender.try_send(RuntimeCommand::Stop { reply }) {
         Ok(()) => receiver.recv().map_err(|_| CabiError::InvalidState)?,
         Err(_) => Err(CabiError::InvalidState),
     };
@@ -688,7 +761,7 @@ fn stop_worker(sender: AsyncSender<RuntimeCommand>, worker: WorkerHandle) -> Res
     result
 }
 
-fn take_running() -> Result<Option<(AsyncSender<RuntimeCommand>, WorkerHandle)>, CabiError> {
+fn take_running() -> Result<Option<(Sender<RuntimeCommand>, WorkerHandle)>, CabiError> {
     let _guard = lock_runtime();
     let runtime = runtime_mut()?;
     let Some(sender) = runtime.sender.take() else {
@@ -700,7 +773,7 @@ fn take_running() -> Result<Option<(AsyncSender<RuntimeCommand>, WorkerHandle)>,
     Ok(Some((sender, worker)))
 }
 
-fn runtime_submit_sender() -> Result<(AsyncSender<RuntimeCommand>, u32), CabiError> {
+fn runtime_submit_sender() -> Result<(Sender<RuntimeCommand>, u32), CabiError> {
     let _guard = lock_runtime();
     let runtime = runtime_mut()?;
     let sender = runtime.sender.clone().ok_or(CabiError::InvalidState)?;
@@ -709,6 +782,12 @@ fn runtime_submit_sender() -> Result<(AsyncSender<RuntimeCommand>, u32), CabiErr
         return Err(CabiError::InvalidState);
     }
     Ok((sender, request_id))
+}
+
+fn runtime_sender() -> Result<Sender<RuntimeCommand>, CabiError> {
+    let _guard = lock_runtime();
+    let runtime = runtime_mut()?;
+    runtime.sender.clone().ok_or(CabiError::InvalidState)
 }
 
 fn runtime_responses() -> Result<Arc<ResponseStore>, CabiError> {
@@ -723,98 +802,6 @@ fn runtime_mut() -> Result<&'static mut RuntimeController, CabiError> {
         return Err(CabiError::InvalidState);
     }
     Ok(unsafe { &mut *ptr })
-}
-
-fn route_output(
-    route: Option<&RouteKey>,
-    output: &DriveOutput,
-    context: &CapabilityContextData,
-) -> Result<(), CabiError> {
-    let Some(route) = route else {
-        return Ok(());
-    };
-    let Some(cap_name) = send_capability(&route.channel) else {
-        return Ok(());
-    };
-
-    for reply in &output.replies {
-        if reply.text.trim().is_empty() {
-            continue;
-        }
-        let arguments = json!({
-            "channel": route.channel,
-            "chat_id": route.chat_id,
-            "message": reply.text,
-        })
-        .to_string();
-        call_capability(cap_name, &arguments, context)?;
-    }
-    Ok(())
-}
-
-fn capability_context(request_id: u32, input: &SubmitInput) -> CapabilityContextData {
-    let route = route_key(input);
-    let target = route_from(
-        input.target_channel.as_deref(),
-        input.target_chat_id.as_deref(),
-    );
-    CapabilityContextData {
-        request_id,
-        channel: route.as_ref().map(|route| route.channel.clone()),
-        chat_id: route.as_ref().map(|route| route.chat_id.clone()),
-        target_channel: target.as_ref().map(|route| route.channel.clone()),
-        target_chat_id: target.as_ref().map(|route| route.chat_id.clone()),
-        source_cap: input.source_cap.clone(),
-    }
-}
-
-fn route_key(input: &SubmitInput) -> Option<RouteKey> {
-    route_from(
-        input.source_channel.as_deref(),
-        input.source_chat_id.as_deref(),
-    )
-    .or_else(|| {
-        route_from(
-            input.target_channel.as_deref(),
-            input.target_chat_id.as_deref(),
-        )
-    })
-}
-
-fn reply_route(input: &SubmitInput) -> Option<RouteKey> {
-    route_from(
-        input.target_channel.as_deref(),
-        input.target_chat_id.as_deref(),
-    )
-    .or_else(|| {
-        route_from(
-            input.source_channel.as_deref(),
-            input.source_chat_id.as_deref(),
-        )
-    })
-}
-
-fn route_from(channel: Option<&str>, chat_id: Option<&str>) -> Option<RouteKey> {
-    let channel = channel?.trim();
-    let chat_id = chat_id?.trim();
-    if channel.is_empty() || chat_id.is_empty() {
-        return None;
-    }
-    Some(RouteKey {
-        channel: channel.to_owned(),
-        chat_id: chat_id.to_owned(),
-    })
-}
-
-fn send_capability(channel: &str) -> Option<&'static str> {
-    match channel {
-        "feishu" => Some("feishu_send_message"),
-        "qq" => Some("qq_send_message"),
-        "tg" | "telegram" => Some("tg_send_message"),
-        "wechat" => Some("wechat_send_message"),
-        "local" | "web" => Some("local_send_message"),
-        _ => None,
-    }
 }
 
 fn response_text(output: &DriveOutput) -> String {
@@ -838,7 +825,6 @@ fn write_response(
     let text = cstring_raw(&response.text)?;
     let error_message = cstring_raw(&response.error_message)?;
     *out_response = ClawAgentResponse {
-        request_id: response.request_id,
         status: match response.status {
             ResponseStatus::Ok => CLAW_AGENT_RESPONSE_STATUS_OK,
             ResponseStatus::Error => CLAW_AGENT_RESPONSE_STATUS_ERROR,
@@ -907,6 +893,10 @@ enum CabiError {
     InvalidArgument,
     #[error("invalid state")]
     InvalidState,
+    #[error("invalid size")]
+    InvalidSize,
+    #[error("not found")]
+    NotFound,
     #[error("timeout")]
     Timeout,
     #[error(transparent)]
@@ -924,6 +914,8 @@ impl CabiError {
         match self {
             Self::InvalidArgument => ESP_ERR_INVALID_ARG,
             Self::InvalidState => ESP_ERR_INVALID_STATE,
+            Self::InvalidSize => ESP_ERR_INVALID_SIZE,
+            Self::NotFound => ESP_ERR_NOT_FOUND,
             Self::Timeout => ESP_ERR_TIMEOUT,
             Self::Thread(_) | Self::Agent(_) | Self::Tool(_) | Self::CapTool(_) => ESP_FAIL,
         }

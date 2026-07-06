@@ -1,4 +1,4 @@
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 
 pub type EspErr = c_int;
 
@@ -6,6 +6,8 @@ pub const ESP_OK: EspErr = 0;
 pub const ESP_FAIL: EspErr = -1;
 pub const ESP_ERR_INVALID_ARG: EspErr = 0x102;
 pub const ESP_ERR_INVALID_STATE: EspErr = 0x103;
+pub const ESP_ERR_INVALID_SIZE: EspErr = 0x104;
+pub const ESP_ERR_NOT_FOUND: EspErr = 0x105;
 pub const ESP_ERR_TIMEOUT: EspErr = 0x107;
 
 pub const CLAW_CAP_KIND_CALLABLE: c_int = 0;
@@ -25,16 +27,8 @@ pub struct ClawAgentConfig {
     pub model: *const c_char,
     pub base_url: *const c_char,
     pub persistence_dir: *const c_char,
-}
-
-#[repr(C)]
-pub struct ClawAgentInput {
-    pub text: *const c_char,
-    pub source_cap: *const c_char,
-    pub source_channel: *const c_char,
-    pub source_chat_id: *const c_char,
-    pub target_channel: *const c_char,
-    pub target_chat_id: *const c_char,
+    pub skills_root_dir: *const c_char,
+    pub system_skills_root_dir: *const c_char,
 }
 
 pub const CLAW_AGENT_RESPONSE_STATUS_OK: c_int = 0;
@@ -42,7 +36,6 @@ pub const CLAW_AGENT_RESPONSE_STATUS_ERROR: c_int = 1;
 
 #[repr(C)]
 pub struct ClawAgentResponse {
-    pub request_id: u32,
     pub status: c_int,
     pub text: *mut c_char,
     pub error_message: *mut c_char,
@@ -62,7 +55,6 @@ pub struct ClawCapCallContext {
     pub target_chat_id: *const c_char,
     pub source_cap: *const c_char,
     pub correlation_id: *const c_char,
-    pub core: *mut c_void,
     pub caller: c_int,
 }
 
@@ -81,7 +73,6 @@ impl Default for ClawCapCallContext {
             target_chat_id: core::ptr::null(),
             source_cap: core::ptr::null(),
             correlation_id: core::ptr::null(),
-            core: core::ptr::null_mut(),
             caller: CLAW_CAP_CALLER_AGENT,
         }
     }

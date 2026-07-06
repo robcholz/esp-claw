@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use claw_api::ClawApiConfig;
 use claw_interface::{ClawFs, ClawHttp, ClawTimer};
+use async_channel::{bounded, Sender};
 use claw_tool::ToolRegistry;
-use claw_utils::{async_oneshot, AsyncOneshotSender};
 
 use crate::agent::{
     AgentIdAllocator, ApprovalDecision, CancelReason, FsAgentFactory, FsAgentFactoryError,
@@ -25,7 +25,8 @@ use self::approval::{ApprovalResolverError, PermissionReplyResolution};
 use self::control::{DriveStop, SessionControl};
 use self::instance::{OrchestratorInstance, PendingApproval};
 
-type SubmitReply = AsyncOneshotSender<Result<DriveOutput, DeliverError>>;
+// A `bounded(1)` channel used as a oneshot: exactly one reply per submission.
+type SubmitReply = Sender<Result<DriveOutput, DeliverError>>;
 
 struct QueuedSubmission {
     text: String,
@@ -149,8 +150,9 @@ where
 {
     /// Build an orchestrator and its concrete filesystem-backed agent factory.
     ///
-    /// `llm_config` is cloned into every agent, and `persistence_dir` is the
-    /// storage root the factory owns below this orchestrator.
+    /// `llm_config` is cloned into every agent, `persistence_dir` is the storage
+    /// root the factory owns below this orchestrator, and `skill_roots` are the
+    /// priority-ordered skill directories every agent's catalog is built from.
     ///
     /// # Errors
     ///
@@ -159,11 +161,13 @@ where
         tools: Arc<ToolRegistry>,
         llm_config: ClawApiConfig,
         persistence_dir: &str,
+        skill_roots: &[String],
     ) -> Result<Self, OrchestratorBuildError> {
         let factory = Arc::new(FsAgentFactory::<F, H, Timer>::new(
             tools,
             llm_config.clone(),
             persistence_dir,
+            skill_roots,
         )?);
         Ok(Self {
             factory,
@@ -192,7 +196,7 @@ where
             return Err(DeliverError::SessionNotFound(session_id));
         }
 
-        let (reply, receiver) = async_oneshot();
+        let (reply, receiver) = bounded(1);
         let should_drive =
             self.enqueue_submission(session_id, QueuedSubmission { text, kind, reply });
 
@@ -200,7 +204,7 @@ where
             self.drive_submissions(session_id).await;
         }
 
-        receiver.await.unwrap_or_else(|| {
+        receiver.recv().await.unwrap_or_else(|_| {
             Err(DeliverError::Agent(
                 "session submit driver ended before replying".to_string(),
             ))
@@ -230,7 +234,7 @@ where
                         control.request_cancel();
                     }
                     if let Some(replaced) = drive.carried.replace(submission) {
-                        let _ = replaced.reply.send(Err(DeliverError::Superseded));
+                        let _ = replaced.reply.try_send(Err(DeliverError::Superseded));
                     }
                 }
             }
@@ -256,7 +260,7 @@ where
                 Ok((output, stop)) => (Ok(output), stop),
                 Err(error) => (Err(error), DriveStop::Quiescent),
             };
-            let _ = submission.reply.send(result);
+            let _ = submission.reply.try_send(result);
             mode = match stop {
                 DriveStop::Quiescent => StartMode::Fresh,
                 DriveStop::Interrupted => StartMode::Interrupted,
