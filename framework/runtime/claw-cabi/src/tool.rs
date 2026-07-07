@@ -1,8 +1,4 @@
-use core::cell::RefCell;
 use core::ffi::{c_char, CStr};
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll};
 use std::ffi::CString;
 
 use claw_tool::{
@@ -16,75 +12,6 @@ use crate::abi::{
     CLAW_CAP_FLAG_CALLABLE_BY_LLM, CLAW_CAP_FLAG_ROOT_AGENT_ONLY, CLAW_CAP_KIND_CALLABLE,
     CLAW_CAP_KIND_HYBRID, ESP_OK, TOOL_OUTPUT_CAPACITY,
 };
-
-#[derive(Clone, Default)]
-pub(crate) struct CapabilityContextData {
-    pub request_id: u32,
-    pub channel: Option<String>,
-    pub chat_id: Option<String>,
-    pub target_channel: Option<String>,
-    pub target_chat_id: Option<String>,
-    pub source_cap: Option<String>,
-}
-
-thread_local! {
-    #[allow(clippy::missing_const_for_thread_local)]
-    static CURRENT_CONTEXT: RefCell<Option<CapabilityContextData>> = const { RefCell::new(None) };
-}
-
-pub(crate) fn with_capability_context<F>(
-    context: CapabilityContextData,
-    future: F,
-) -> CapabilityContextFuture<F>
-where
-    F: Future,
-{
-    CapabilityContextFuture {
-        context,
-        future: Box::pin(future),
-    }
-}
-
-pub(crate) struct CapabilityContextFuture<F> {
-    context: CapabilityContextData,
-    future: Pin<Box<F>>,
-}
-
-impl<F> Future for CapabilityContextFuture<F>
-where
-    F: Future,
-{
-    type Output = F::Output;
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let _guard = CurrentContextGuard::enter(self.context.clone());
-        self.future.as_mut().poll(context)
-    }
-}
-
-struct CurrentContextGuard {
-    previous: Option<CapabilityContextData>,
-}
-
-impl CurrentContextGuard {
-    fn enter(context: CapabilityContextData) -> Self {
-        let previous = CURRENT_CONTEXT.with(|slot| slot.replace(Some(context)));
-        Self { previous }
-    }
-}
-
-impl Drop for CurrentContextGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        CURRENT_CONTEXT.with(|slot| {
-            let _ = slot.replace(previous);
-        });
-    }
-}
-
-fn current_context() -> CapabilityContextData {
-    CURRENT_CONTEXT.with(|slot| slot.borrow().clone().unwrap_or_default())
-}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CapToolError {
@@ -184,32 +111,15 @@ impl SyncToolHandler for CapTool {
         if call.name() != self.name {
             return Err(ToolError::NotFound(call.name().to_owned()).into());
         }
-        call_capability(&self.name, call.arguments_json(), &current_context())
+        call_capability(&self.name, call.arguments_json())
     }
 }
 
-pub(crate) fn call_capability(
-    name: &str,
-    arguments_json: &str,
-    context: &CapabilityContextData,
-) -> ToolResult<ToolOutput> {
+pub(crate) fn call_capability(name: &str, arguments_json: &str) -> ToolResult<ToolOutput> {
     let name = cstring(name)?;
     let arguments_json = cstring(arguments_json)?;
-    let channel = optional_cstring(context.channel.as_deref())?;
-    let chat_id = optional_cstring(context.chat_id.as_deref())?;
-    let target_channel = optional_cstring(context.target_channel.as_deref())?;
-    let target_chat_id = optional_cstring(context.target_chat_id.as_deref())?;
-    let source_cap = optional_cstring(context.source_cap.as_deref())?;
     let mut output = vec![0u8; TOOL_OUTPUT_CAPACITY];
-    let ctx = ClawCapCallContext {
-        request_id: context.request_id,
-        channel: c_ptr(&channel),
-        chat_id: c_ptr(&chat_id),
-        target_channel: c_ptr(&target_channel),
-        target_chat_id: c_ptr(&target_chat_id),
-        source_cap: c_ptr(&source_cap),
-        ..ClawCapCallContext::default()
-    };
+    let ctx = ClawCapCallContext::default();
     let err = unsafe {
         claw_cap_call(
             name.as_ptr(),
@@ -237,16 +147,6 @@ fn c_string(ptr: *const c_char) -> Option<String> {
 fn cstring(value: &str) -> Result<CString, ToolInvokeError> {
     CString::new(value)
         .map_err(|_| ToolError::InvalidArguments("string contains nul".into()).into())
-}
-
-fn optional_cstring(value: Option<&str>) -> Result<Option<CString>, ToolInvokeError> {
-    value.map(cstring).transpose()
-}
-
-fn c_ptr(value: &Option<CString>) -> *const c_char {
-    value
-        .as_ref()
-        .map_or(core::ptr::null(), |value| value.as_ptr())
 }
 
 fn c_buffer_to_string(buffer: &[u8]) -> String {

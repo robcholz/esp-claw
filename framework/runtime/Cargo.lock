@@ -138,6 +138,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 name = "claw-agent"
 version = "0.1.0"
 dependencies = [
+ "anstyle",
  "anyhow",
  "claw-api",
  "claw-context",
@@ -181,14 +182,11 @@ dependencies = [
 name = "claw-cabi"
 version = "0.1.0"
 dependencies = [
- "async-channel",
  "claw-agent",
  "claw-api",
- "claw-core",
  "claw-interface",
  "claw-sys",
  "claw-tool",
- "edge-executor",
  "futures-core",
  "futures-lite 2.6.1",
  "serde_json",
@@ -217,6 +215,7 @@ dependencies = [
  "claw-tool",
  "claw-utils",
  "dotenvy",
+ "futures-core",
  "futures-lite 2.6.1",
  "proc-macro2",
  "quote",
@@ -297,6 +296,8 @@ name = "claw-sys"
 version = "0.1.0"
 dependencies = [
  "claw-interface",
+ "edge-executor",
+ "futures-lite 2.6.1",
  "log",
  "serde_json",
 ]

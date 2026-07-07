@@ -44,6 +44,8 @@ dev = [
     "dep:dotenvy",
     "dep:anyhow",
     "dep:tokio",
+    "dep:futures-lite",
+    "dep:anstyle",
 ]
 
 [dependencies]
@@ -63,13 +65,21 @@ anyhow = { version = "1", optional = true }
 # Dev-only: the `claw-agent-chat` bin loads `claw-core/.env.local`.
 dotenvy = { version = "0.15", optional = true }
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"], optional = true }
+# Dev-only: `StreamExt` to drain the session event stream in the REPL/examples.
+futures-lite = { version = "2", optional = true }
+# Dev-only: colored, aligned event labels for the `claw-agent-chat` REPL.
+anstyle = { version = "1", optional = true }
 
 [dev-dependencies]
 claw-context = { path = "../claw-context" }
 # In-memory fs + scripted HTTP doubles so the end-to-end tests run hermetically
 # (no network, no API key) entirely through the public API; `stdthread` is the
 # host-target executor backend used by agent tests.
-claw-interface = { path = "../claw-interface", features = ["test-doubles", "stdthread"] }
+claw-interface = { path = "../claw-interface", features = [
+    "test-doubles",
+    "stdthread",
+    "tokioexecutor",
+] }
 claw-utils = { path = "../claw-utils" }
 serde_json = "1"
 # `block_on` for tests (smol family; replaces the removed local spin executor).

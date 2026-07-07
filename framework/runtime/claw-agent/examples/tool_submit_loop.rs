@@ -6,7 +6,8 @@
 //!
 //! 1. Build an [`AgentSystem`] and register a **tool**.
 //! 2. Start the registered runtime objects.
-//! 3. Submit user text to an explicit session and read the returned replies.
+//! 3. Open a session, submit user text through its control half, and read the
+//!    returned replies from its event half.
 //!
 //! The LLM is a scripted in-memory double and the filesystem is in-memory, so the
 //! example runs hermetically (no network, no API key):
@@ -16,11 +17,13 @@
 //!   --target x86_64-unknown-linux-gnu
 //! ```
 
-use claw_agent::AgentSystem;
+use claw_agent::{AgentSystem, SessionEvent};
 use claw_api::{BackendKind, ClawApiConfig};
-use claw_core::DeliveryKind;
-use claw_interface::{BlockingHttpAdapter, ImmediateTimer, MemFs, SharedScriptHttp};
+use claw_interface::{
+    BlockingHttpAdapter, ImmediateTimer, MemFs, SharedScriptHttp, StdThread, TokioExecutor,
+};
 use claw_tool::{SyncToolHandler, Tool, ToolInvocation, ToolOutput, ToolResult, ToolSpec};
+use futures_lite::StreamExt;
 
 /// A tool: returns a fixed timestamp. Registering it makes `time_now`
 /// resolvable by the agent; whether the model calls it is up to the prompt.
@@ -71,7 +74,10 @@ async fn main() -> anyhow::Result<()> {
         "Hello from the agent — the local time is 2026-06-29T17:00:00Z.",
     )]);
 
-    let system = AgentSystem::<MemFs, BlockingHttpAdapter<SharedScriptHttp>, ImmediateTimer>::new(
+    let system = AgentSystem::<MemFs, BlockingHttpAdapter<SharedScriptHttp>, ImmediateTimer>::new::<
+        StdThread,
+        TokioExecutor,
+    >(
         scripted_llm(),
         claw_agent::AgentPersistenceConfig::new("/mem"),
     )?;
@@ -83,23 +89,25 @@ async fn main() -> anyhow::Result<()> {
     let session = system.new_session();
 
     // 2. Drive the loop: explicit session id selects the agent session.
-    let output = system
-        .submit(
-            session,
-            "Hi, what time is it?".to_string(),
-            DeliveryKind::Interrupt,
-        )
-        .await?;
+    let (control, mut events) = system.open_session(session)?;
+    control.submit("Hi, what time is it?").await?;
 
-    println!(
-        "\nsession `{}` received {} reply(ies):",
-        session,
-        output.replies.len()
-    );
-    for reply in &output.replies {
-        println!("  > {}", reply.text);
+    println!("\nsession `{session}` events:");
+    let mut outputs = Vec::new();
+    while let Some(event) = events.next().await {
+        match event {
+            SessionEvent::Output { text } => {
+                println!("  > {text}");
+                outputs.push(text);
+            }
+            SessionEvent::Reasoning { text } => println!("  [thinking] {text}"),
+            SessionEvent::Tools { names } => println!("  [tools] {}", names.join(", ")),
+            SessionEvent::Error { message } => println!("  [error] {message}"),
+            SessionEvent::TurnEnded => break,
+            other => println!("  [{other:?}]"),
+        }
     }
-    assert_eq!(output.replies.len(), 1, "expected exactly one reply");
+    assert_eq!(outputs.len(), 1, "expected exactly one output");
 
     Ok(())
 }

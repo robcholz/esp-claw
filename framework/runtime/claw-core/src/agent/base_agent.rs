@@ -65,6 +65,7 @@ use super::iteration_loop::{
 };
 use crate::agent::manifest::RetryCount;
 use crate::agent::tools::{internal_tools, ControlSignal, ControlSink};
+use crate::event::EventSink;
 use crate::memory::{
     AssistantCommit, ContextAdapter, ContextAdapterInput, SkillContextAdapter, Transcript,
 };
@@ -96,35 +97,19 @@ crate::define_id_allocator!(
 // Public command / outcome vocabulary
 // ===========================================================================
 
-/// The synthetic user turn recorded before an interrupting message.
-///
-/// It tells the next model iteration that the previous autonomous path was cut
-/// short by newer input while keeping the task alive.
-const INTERRUPT_MARKER: &str =
-    "[conversation interrupted: new input arrived; abandoning the previous train of thought]";
-
 /// Inbound: a control input handed to the agent. This is the agent's entire
 /// external surface — the outside drives the agent only through these.
 ///
 /// Notably there is **no `Preempt` command**: the cooperative abort path is the
 /// separate [`AgentAbortHandle`] and carries no message payload. New information
-/// arrives as [`AppendMessage`](Self::AppendMessage) only at an idle boundary, or
-/// as [`Interrupt`](Self::Interrupt) when it supersedes active work; hard task
-/// termination is [`Cancel`](Self::Cancel).
+/// arrives as [`AppendMessage`](Self::AppendMessage) only at an idle boundary;
+/// hard task termination is [`Cancel`](Self::Cancel).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentCommand {
     /// Start a fresh task with a user message. This is valid only when the agent
     /// is idle; the orchestrator is responsible for deferring append delivery
     /// until that boundary.
     AppendMessage(String),
-    /// Gracefully interrupt the current task with a newer user message. The
-    /// agent records an interruption marker, appends `message`, and re-decides on
-    /// the next iteration. Unlike [`Cancel`](Self::Cancel), this does not abort
-    /// the in-flight LLM/tool round and does not end the task.
-    Interrupt {
-        /// The newer user message that interrupted the current train of thought.
-        message: String,
-    },
     /// Abandon the current task. (Orchestrator-initiated hard stop — distinct
     /// from the agent ending itself via `end_conversation`.) Being disruptive,
     /// it discards the still-open turn instead of writing a marker, so cancelled
@@ -193,8 +178,7 @@ impl AgentLifecycle {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AgentCommandError {
     /// [`AppendMessage`](AgentCommand::AppendMessage) is only accepted at an idle
-    /// boundary. Active-task input must use [`Interrupt`](AgentCommand::Interrupt)
-    /// or be deferred by the driver.
+    /// boundary. Active-task input must be deferred by the driver.
     #[error("cannot append: the agent is {state:?}, not idle")]
     CannotAppend {
         /// The state the agent was in when append was rejected.
@@ -227,8 +211,6 @@ pub enum AgentCommandError {
 pub enum CancelReason {
     /// A human asked to stop.
     UserRequested,
-    /// The orchestrator replaced this task with a newer one.
-    Superseded,
     /// The host is shutting the agent down.
     Shutdown,
 }
@@ -826,7 +808,7 @@ impl<H: ClawHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
     ///     }
     /// }
     /// ```
-    pub async fn tick(&mut self) -> TickOutcome {
+    pub async fn tick(&mut self, events: &EventSink) -> TickOutcome {
         self.outcome = None;
 
         // 1. External commands.
@@ -839,7 +821,7 @@ impl<H: ClawHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
             // Context assembly is owned by `claw-context`: `run_iteration` calls
             // `Context::request`, which re-renders the prefix only if a block
             // changed since last tick. Nothing to prepare or degrade here.
-            let outcome = self.run_iteration(iteration_id).await;
+            let outcome = self.run_iteration(iteration_id, events).await;
             self.reduce_outcome(outcome);
             // 3. Internal-tool signals raised during the iteration, folded
             //    back through the same reducer.
@@ -865,7 +847,11 @@ impl<H: ClawHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
     /// `RequestContext`, re-rendering the prefix only on a real change. No request
     /// stitching happens anywhere else; reminders are never written to memory, so
     /// the cached system/history prefix is untouched.
-    async fn run_iteration(&mut self, iteration_id: IterationId) -> IterationResult {
+    async fn run_iteration(
+        &mut self,
+        iteration_id: IterationId,
+        events: &EventSink,
+    ) -> IterationResult {
         let tools = self.tools.begin()?;
         let history_view = self.transcript.as_history();
         Self::prepare_adapter_context(&mut self.adapters, history_view).await;
@@ -884,6 +870,7 @@ impl<H: ClawHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
             llm: &mut self.llm,
             interruption: &self.interruption,
             retry: self.retry_policy,
+            events,
         };
         let gate = &self.gate as &dyn ToolGate;
         let context = self.context.request(&history);
@@ -931,18 +918,6 @@ impl<H: ClawHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
         match inbound {
             Inbound::Command(AgentCommand::AppendMessage(text)) | Inbound::TaskInput(text) => {
                 self.append_task_input(&text);
-            }
-            Inbound::Command(AgentCommand::Interrupt { message }) => {
-                let starts_task = self.lifecycle == AgentLifecycle::Idle;
-                if starts_task {
-                    // A graceful interrupt can arrive after the prior drive
-                    // quiesced by race; in that case it starts a normal fresh
-                    // task, but still records why this message was treated as an
-                    // interrupt by the caller.
-                    self.start_task();
-                }
-                self.transcript.append_user(INTERRUPT_MARKER, starts_task);
-                self.transcript.append_user(&message, false);
             }
             Inbound::Command(AgentCommand::Cancel { reason }) => {
                 // Cancel is *disruptive* (unlike append/interrupt/approve, which
@@ -1245,18 +1220,13 @@ fn classify(
     use AgentLifecycle as State;
     match (state, command) {
         // External append starts a fresh task only at an idle boundary. Active
-        // task input must arrive as Interrupt, or as crate-internal TaskInput
-        // through the agent graph rather than as an AgentCommand.
+        // task input is queued by the orchestrator until that boundary.
         (State::Idle, Command::AppendMessage(_)) => Ok(State::Running),
         (state @ (State::Running | State::AwaitingApproval(_)), Command::AppendMessage(_)) => {
             Err(AgentCommandError::CannotAppend {
                 state: state.public(),
             })
         }
-        (State::Idle, Command::Interrupt { .. }) => Ok(State::Running),
-        (State::Running, Command::Interrupt { .. }) => Ok(State::Running),
-        (State::AwaitingApproval(id), Command::Interrupt { .. }) => Ok(State::AwaitingApproval(id)),
-
         // Cancel ends an active task; there is nothing to cancel when idle.
         (State::Idle, Command::Cancel { .. }) => Err(AgentCommandError::NothingToCancel),
         (State::Running | State::AwaitingApproval(_), Command::Cancel { .. }) => Ok(State::Idle),
@@ -1304,27 +1274,6 @@ mod tests {
             Err(AgentCommandError::CannotAppend {
                 state: AgentState::AwaitingApproval,
             })
-        );
-    }
-
-    #[test]
-    fn interrupt_is_a_content_command_in_every_state() {
-        let command = AgentCommand::Interrupt {
-            message: "newer input".to_string(),
-        };
-        let approval = ApprovalId(7);
-
-        assert_eq!(
-            classify(AgentLifecycle::Idle, &command),
-            Ok(AgentLifecycle::Running)
-        );
-        assert_eq!(
-            classify(AgentLifecycle::Running, &command),
-            Ok(AgentLifecycle::Running)
-        );
-        assert_eq!(
-            classify(AgentLifecycle::AwaitingApproval(approval), &command),
-            Ok(AgentLifecycle::AwaitingApproval(approval))
         );
     }
 

@@ -10,42 +10,100 @@
 //! cargo run -p claw-agent --features dev --bin claw-agent-chat --target x86_64-unknown-linux-gnu
 //! ```
 //!
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 
+use anstyle::{AnsiColor, Style};
 use anyhow::{bail, Result};
-use claw_agent::{AgentPersistenceConfig, AgentSystem, HostAgentSystem};
+use claw_agent::{
+    AgentPersistenceConfig, AgentSystem, SessionControl, SessionEvent, SessionEventStream,
+};
 use claw_api::{BackendKind, ClawApiConfig};
-use claw_core::{DeliveryKind, SessionId};
+use futures_lite::StreamExt;
 
 const MEMORY_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/output/claw-agent-chat");
 
 struct ChatDriver {
-    system: HostAgentSystem,
-    session: SessionId,
+    control: SessionControl,
+    events: SessionEventStream,
 }
 
 impl ChatDriver {
-    fn new(system: HostAgentSystem, session: SessionId) -> Self {
-        Self { system, session }
+    fn new(control: SessionControl, events: SessionEventStream) -> Self {
+        Self { control, events }
     }
 
-    async fn send(
-        &mut self,
-        text: impl Into<String>,
-    ) -> Result<Vec<String>, claw_agent::AgentError> {
-        let output = self
-            .system
-            .submit(self.session, text.into(), DeliveryKind::Interrupt)
-            .await?;
-        Ok(output.replies.into_iter().map(|reply| reply.text).collect())
+    /// Submit one input and print events until that user-visible turn ends.
+    /// Returns whether the turn produced any assistant-visible output.
+    async fn send(&mut self, text: impl Into<String>) -> bool {
+        if let Err(error) = self.control.submit(text.into()).await {
+            print_event("error", &error.to_string(), EventStyle::Error);
+            return false;
+        }
+        let mut saw_output = false;
+        while let Some(event) = self.events.next().await {
+            match event {
+                SessionEvent::Reasoning { text } => {
+                    print_event("think", &text, EventStyle::Thinking);
+                }
+                SessionEvent::Tools { names } => {
+                    print_event("tools", &names.join(", "), EventStyle::Tools);
+                }
+                SessionEvent::Output { text } => {
+                    saw_output = true;
+                    println!("\n{text}\n");
+                }
+                SessionEvent::Error { message } => {
+                    print_event("error", &message, EventStyle::Error)
+                }
+                SessionEvent::TurnEnded | SessionEvent::Closed => break,
+                SessionEvent::TurnStarted { .. }
+                | SessionEvent::IterationStarted { .. }
+                | SessionEvent::IterationEnded => {}
+            }
+        }
+        saw_output
+    }
+}
+
+enum EventStyle {
+    Thinking,
+    Tools,
+    Error,
+}
+
+impl EventStyle {
+    fn style(&self) -> Style {
+        if !io::stderr().is_terminal() {
+            return Style::new();
+        }
+
+        match self {
+            Self::Thinking => Style::new().dimmed().fg_color(Some(AnsiColor::Cyan.into())),
+            Self::Tools => Style::new().bold().fg_color(Some(AnsiColor::Green.into())),
+            Self::Error => Style::new().bold().fg_color(Some(AnsiColor::Red.into())),
+        }
+    }
+}
+
+fn print_event(label: &str, message: &str, event_style: EventStyle) {
+    let style = event_style.style();
+    let mut lines = message.lines();
+    let Some(first) = lines.next() else {
+        eprintln!("  {style}{label:<5}{style:#}");
+        return;
+    };
+
+    eprintln!("  {style}{label:<5}{style:#}  {first}");
+    for line in lines {
+        eprintln!("         {line}");
     }
 }
 
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("error: {error}");
+        print_event("error", &error.to_string(), EventStyle::Error);
         std::process::exit(1);
     }
 }
@@ -57,7 +115,8 @@ async fn run() -> Result<()> {
     let system = AgentSystem::on_disk(llm_config()?, persistence)?;
     system.start_all()?;
     let session = system.new_session();
-    let mut chat = ChatDriver::new(system, session);
+    let (control, events) = system.open_session(session)?;
+    let mut chat = ChatDriver::new(control, events);
 
     eprintln!("Memory:  {MEMORY_DIR}");
     eprintln!("Type your message and press Enter. Empty line or Ctrl-D to quit.\n");
@@ -76,12 +135,8 @@ async fn run() -> Result<()> {
             break;
         }
 
-        let replies = chat.send(input).await?;
-        if replies.is_empty() {
+        if !chat.send(input).await {
             println!("\n(no reply)\n");
-        }
-        for reply in replies {
-            println!("\n{reply}\n");
         }
     }
 

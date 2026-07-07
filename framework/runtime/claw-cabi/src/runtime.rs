@@ -1,38 +1,41 @@
 use core::ffi::{c_char, CStr};
-use core::future::Future;
 use core::pin::Pin;
 use core::ptr;
 use core::task::{Context, Poll};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::rc::Rc;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Wake, Waker};
+use std::time::Duration;
 
-use claw_agent::{AgentError, AgentPersistenceConfig, AgentSystem};
+use claw_agent::{
+    AgentError, AgentPersistenceConfig, AgentSystem, OpenSessionError, SessionControl,
+    SessionEvent, SessionEventStream, SessionId,
+};
 use claw_api::{BackendKind, ClawApiConfig};
-use claw_core::{DeliveryKind, DriveOutput, SessionId};
-use claw_interface::{ClawThread, CoreAffinity, Priority, WorkerHandle};
-use claw_sys::{EspIdfFs, EspIdfHttp, EspIdfThread, EspIdfTimer};
+use claw_interface::{Cancel, ClawTimer};
+use claw_sys::{EspIdfExecutor, EspIdfFs, EspIdfHttp, EspIdfThread, EspIdfTimer};
 
-use async_channel::{Receiver, Sender};
 use futures_core::Stream;
+use futures_lite::StreamExt;
 
 use crate::abi::{
-    ClawAgentConfig, ClawAgentResponse, EspErr, CLAW_AGENT_RESPONSE_STATUS_ERROR,
-    CLAW_AGENT_RESPONSE_STATUS_OK, ESP_ERR_INVALID_ARG, ESP_ERR_INVALID_SIZE,
-    ESP_ERR_INVALID_STATE, ESP_ERR_NOT_FOUND, ESP_ERR_TIMEOUT, ESP_FAIL, ESP_OK,
+    ClawAgentConfig, ClawAgentEvent, EspErr, CLAW_AGENT_EVENT_KIND_CLOSED,
+    CLAW_AGENT_EVENT_KIND_DONE, CLAW_AGENT_EVENT_KIND_ERROR, CLAW_AGENT_EVENT_KIND_OUTPUT,
+    CLAW_AGENT_EVENT_KIND_REASONING, CLAW_AGENT_EVENT_KIND_TOOLS, ESP_ERR_INVALID_ARG,
+    ESP_ERR_INVALID_SIZE, ESP_ERR_INVALID_STATE, ESP_ERR_NOT_FOUND, ESP_ERR_TIMEOUT, ESP_FAIL,
+    ESP_OK,
 };
-use crate::executor;
-use crate::tool::{register_capability_tools, with_capability_context, CapabilityContextData};
+use crate::tool::register_capability_tools;
 
-type DeviceAgent = Rc<AgentSystem<EspIdfFs, EspIdfHttp, EspIdfTimer>>;
-type InflightSubmit = Pin<Box<dyn Future<Output = CompletedSubmit>>>;
-
-const AGENT_WORKER_STACK_SIZE: usize = 64 * 1024;
+/// The device agent runtime. `AgentSystem` is now backend-erased and
+/// `Send + Sync` (its `Orchestrator` handle owns the drive worker), so it is held
+/// directly here and driven concurrently: every open session has one event
+/// stream while the FFI thread only enqueues commands and drains events.
+type DeviceAgent = AgentSystem<EspIdfFs, EspIdfHttp, EspIdfTimer>;
 
 static RUNTIME: AtomicPtr<RuntimeController> = AtomicPtr::new(ptr::null_mut());
 static RUNTIME_LOCK: Mutex<()> = Mutex::new(());
@@ -45,145 +48,52 @@ struct RuntimeConfig {
 
 struct RuntimeController {
     config: RuntimeConfig,
-    responses: Arc<ResponseStore>,
-    next_request_id: AtomicU32,
-    sender: Option<Sender<RuntimeCommand>>,
-    worker: Option<WorkerHandle>,
+    /// The running agent, present between `start` and `stop`/`deinit`. Dropping it
+    /// joins the orchestrator's drive worker.
+    agent: Option<DeviceAgent>,
+    /// Open sessions keyed by numeric session id.
+    sessions: Mutex<HashMap<u32, Arc<OpenSession>>>,
 }
 
-#[derive(Default)]
-struct ResponseStore {
-    responses: Mutex<HashMap<u32, SubmitResponse>>,
-    ready: Condvar,
+/// One open session connection. The stream is drained incrementally — one
+/// [`SessionEvent`] per `receive` — while commands use the cloneable control half.
+struct OpenSession {
+    stream: Mutex<SessionEventStream>,
+    control: SessionControl,
+    terminal: AtomicBool,
 }
 
-impl ResponseStore {
-    fn finish(&self, response: SubmitResponse) {
-        let mut responses = self
-            .responses
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        responses.insert(response.request_id, response);
-        self.ready.notify_all();
-    }
+/// One event handed across the FFI, mapped from a [`SessionEvent`].
+enum FfiEvent {
+    Output(String),
+    Reasoning(String),
+    Tools(String),
+    Done,
+    Error(String),
+    Closed,
+}
 
-    fn receive(
-        &self,
-        session_id: u32,
-        request_id: u32,
-        timeout_ms: u32,
-    ) -> Result<SubmitResponse, CabiError> {
-        let mut responses = self
-            .responses
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(response) = responses.get(&request_id) {
-            if response.session_id != session_id {
-                return Err(CabiError::InvalidArgument);
-            }
-        }
-        if let Some(response) = responses.remove(&request_id) {
-            return Ok(response);
-        }
-        if timeout_ms == 0 {
-            return Err(CabiError::Timeout);
-        }
-
-        let timeout = Duration::from_millis(u64::from(timeout_ms));
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or(CabiError::InvalidArgument)?;
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(CabiError::Timeout);
-            }
-            let remaining = deadline.duration_since(now);
-            let (guard, timed_out) = wait_timeout(&self.ready, responses, remaining);
-            responses = guard;
-            if let Some(response) = responses.get(&request_id) {
-                if response.session_id != session_id {
-                    return Err(CabiError::InvalidArgument);
-                }
-            }
-            if let Some(response) = responses.remove(&request_id) {
-                return Ok(response);
-            }
-            if timed_out {
-                return Err(CabiError::Timeout);
-            }
-        }
+impl FfiEvent {
+    fn is_terminal(&self) -> bool {
+        matches!(self, FfiEvent::Closed)
     }
 }
 
-fn wait_timeout<'a>(
-    ready: &Condvar,
-    guard: MutexGuard<'a, HashMap<u32, SubmitResponse>>,
-    timeout: Duration,
-) -> (MutexGuard<'a, HashMap<u32, SubmitResponse>>, bool) {
-    match ready.wait_timeout(guard, timeout) {
-        Ok((guard, status)) => (guard, status.timed_out()),
-        Err(poison) => {
-            let (guard, status) = poison.into_inner();
-            (guard, status.timed_out())
-        }
+/// Map a stream event to its FFI form. `None` marks a bracket/meta event
+/// (`TurnStarted`, `IterationStarted`/`IterationEnded`) that C does not surface;
+/// the puller skips it and pulls the next.
+fn map_event(event: SessionEvent) -> Option<FfiEvent> {
+    match event {
+        SessionEvent::Output { text } => Some(FfiEvent::Output(text)),
+        SessionEvent::Reasoning { text } => Some(FfiEvent::Reasoning(text)),
+        SessionEvent::Tools { names } => Some(FfiEvent::Tools(names.join(", "))),
+        SessionEvent::Error { message } => Some(FfiEvent::Error(message)),
+        SessionEvent::TurnEnded => Some(FfiEvent::Done),
+        SessionEvent::Closed => Some(FfiEvent::Closed),
+        SessionEvent::TurnStarted { .. }
+        | SessionEvent::IterationStarted { .. }
+        | SessionEvent::IterationEnded => None,
     }
-}
-
-#[derive(Clone, Debug)]
-struct SubmitInput {
-    text: String,
-}
-
-struct SubmitResponse {
-    request_id: u32,
-    session_id: u32,
-    status: ResponseStatus,
-    text: String,
-    error_message: String,
-}
-
-enum ResponseStatus {
-    Ok,
-    Error,
-}
-
-struct CompletedSubmit {
-    store_response: bool,
-    response: SubmitResponse,
-}
-
-struct RuntimeState {
-    agent: DeviceAgent,
-    responses: Arc<ResponseStore>,
-}
-
-enum RuntimeCommand {
-    Submit {
-        request_id: u32,
-        session: SessionId,
-        input: SubmitInput,
-        store_response: bool,
-        reply: mpsc::Sender<Result<(), CabiError>>,
-    },
-    CreateSession {
-        reply: mpsc::Sender<Result<SessionId, CabiError>>,
-    },
-    ListSessions {
-        reply: mpsc::Sender<Result<Vec<SessionId>, CabiError>>,
-    },
-    DeleteSession {
-        session: SessionId,
-        reply: mpsc::Sender<Result<(), CabiError>>,
-    },
-    Stop {
-        reply: mpsc::Sender<Result<(), CabiError>>,
-    },
-}
-
-enum WorkerEvent {
-    Command(Option<RuntimeCommand>),
-    InflightDone(CompletedSubmit),
 }
 
 #[no_mangle]
@@ -215,12 +125,14 @@ pub extern "C" fn claw_agent_deinit() -> EspErr {
 ///
 /// # Safety
 /// `input` must point to valid UTF-8 C strings for this call.
-pub unsafe extern "C" fn claw_agent_session_submit(
-    session_id: u32,
-    text: *const c_char,
-    out_request_id: *mut u32,
-) -> EspErr {
-    ffi_result(|| submit_session(session_id, text, out_request_id))
+pub unsafe extern "C" fn claw_agent_session_submit(session_id: u32, text: *const c_char) -> EspErr {
+    ffi_result(|| submit_session(session_id, text))
+}
+
+#[no_mangle]
+/// Open a numeric session's event stream.
+pub extern "C" fn claw_agent_session_open(session_id: u32) -> EspErr {
+    ffi_result(|| session_open(session_id))
 }
 
 #[no_mangle]
@@ -247,32 +159,43 @@ pub unsafe extern "C" fn claw_agent_session_list(
 }
 
 #[no_mangle]
-/// Delete a numeric session.
-pub extern "C" fn claw_agent_session_delete(session_id: u32) -> EspErr {
-    ffi_result(|| session_delete(session_id))
+/// Close a numeric session.
+pub extern "C" fn claw_agent_session_close(session_id: u32) -> EspErr {
+    ffi_result(|| session_close(session_id))
 }
 
 #[no_mangle]
-/// Receive one completed response.
+/// Receive the next event from an open session (one event per call).
 ///
 /// # Safety
-/// `out_response` must point to writable memory for one response.
+/// `out_event` must point to writable memory for one event.
 pub unsafe extern "C" fn claw_agent_session_receive(
     session_id: u32,
-    request_id: u32,
-    out_response: *mut ClawAgentResponse,
+    out_event: *mut ClawAgentEvent,
     timeout_ms: u32,
 ) -> EspErr {
-    ffi_result(|| receive(session_id, request_id, out_response, timeout_ms))
+    ffi_result(|| receive(session_id, out_event, timeout_ms))
 }
 
 #[no_mangle]
-/// Release strings owned by a response returned from `claw_agent_session_receive`.
+/// Request graceful interruption of the active foreground turn.
+pub extern "C" fn claw_agent_session_interrupt(session_id: u32) -> EspErr {
+    ffi_result(|| session_interrupt(session_id))
+}
+
+#[no_mangle]
+/// Request hard cancellation of foreground and background session work.
+pub extern "C" fn claw_agent_session_cancel(session_id: u32) -> EspErr {
+    ffi_result(|| session_cancel(session_id))
+}
+
+#[no_mangle]
+/// Release strings owned by an event returned from `claw_agent_session_receive`.
 ///
 /// # Safety
-/// `response` must be null or a response returned by `claw_agent_session_receive`.
-pub unsafe extern "C" fn claw_agent_session_response_free(response: *mut ClawAgentResponse) {
-    free_response(response);
+/// `event` must be null or an event returned by `claw_agent_session_receive`.
+pub unsafe extern "C" fn claw_agent_event_free(event: *mut ClawAgentEvent) {
+    free_event(event);
 }
 
 fn init(config: *const ClawAgentConfig) -> Result<(), CabiError> {
@@ -310,59 +233,47 @@ fn init(config: *const ClawAgentConfig) -> Result<(), CabiError> {
 
     let runtime = Box::new(RuntimeController {
         config: RuntimeConfig { api, persistence },
-        responses: Arc::new(ResponseStore::default()),
-        next_request_id: AtomicU32::new(1),
-        sender: None,
-        worker: None,
+        agent: None,
+        sessions: Mutex::new(HashMap::new()),
     });
     RUNTIME.store(Box::into_raw(runtime), Ordering::Release);
     Ok(())
 }
 
 fn start() -> Result<(), CabiError> {
-    let ready_receiver = {
-        let _guard = lock_runtime();
-        let runtime = runtime_mut()?;
-        if runtime.sender.is_some() {
-            return Ok(());
-        }
-
-        let (sender, receiver) = async_channel::unbounded();
-        let (ready_sender, ready_receiver) = mpsc::channel();
-        let config = runtime.config.clone();
-        let responses = Arc::clone(&runtime.responses);
-        let worker = EspIdfThread.spawn_worker(
-            "claw_agent",
-            AGENT_WORKER_STACK_SIZE,
-            Priority::Normal,
-            CoreAffinity::Any,
-            move || run_worker(config, responses, receiver, ready_sender),
-        )?;
-        runtime.sender = Some(sender);
-        runtime.worker = Some(worker);
-        ready_receiver
-    };
-
-    let result = ready_receiver.recv().map_err(|_| CabiError::InvalidState)?;
-    if result.is_err() {
-        let worker = {
-            let _guard = lock_runtime();
-            let runtime = runtime_mut()?;
-            runtime.sender = None;
-            runtime.worker.take()
-        };
-        if let Some(worker) = worker {
-            worker.join();
-        }
+    let _guard = lock_runtime();
+    let runtime = runtime_mut()?;
+    if runtime.agent.is_some() {
+        return Ok(());
     }
-    result
+    // `AgentSystem::new` spawns the orchestrator's drive worker (via `EspIdfThread`)
+    // and blocks until it reports readiness, so a build failure surfaces here.
+    let agent =
+        AgentSystem::<EspIdfFs, EspIdfHttp, EspIdfTimer>::new::<EspIdfThread, EspIdfExecutor>(
+            runtime.config.api.clone(),
+            runtime.config.persistence.clone(),
+        )?;
+    register_capability_tools(agent.tool_registry())?;
+    agent.start_all()?;
+    runtime.agent = Some(agent);
+    Ok(())
 }
 
 fn stop() -> Result<(), CabiError> {
-    let Some((sender, worker)) = take_running()? else {
-        return Ok(());
+    // Take the agent out under the lock, then stop/drop it outside so the
+    // orchestrator worker join never happens while holding the runtime lock.
+    let agent = {
+        let _guard = lock_runtime();
+        let runtime = runtime_mut()?;
+        open_sessions(runtime).clear();
+        runtime.agent.take()
     };
-    stop_worker(sender, worker)
+    if let Some(agent) = agent {
+        let result = agent.stop_all().map_err(CabiError::from);
+        drop(agent);
+        return result.map(|_| ());
+    }
+    Ok(())
 }
 
 fn deinit() -> Result<(), CabiError> {
@@ -375,48 +286,60 @@ fn deinit() -> Result<(), CabiError> {
     }
 
     let mut runtime = unsafe { Box::from_raw(ptr) };
-    let result = match (runtime.sender.take(), runtime.worker.take()) {
-        (Some(sender), Some(worker)) => stop_worker(sender, worker),
-        (_, Some(worker)) => {
-            worker.join();
-            Ok(())
-        }
-        _ => Ok(()),
-    };
+    let agent = runtime.agent.take();
     drop(runtime);
-    result
+    if let Some(agent) = agent {
+        let _ = agent.stop_all();
+        drop(agent);
+    }
+    Ok(())
 }
 
-fn submit_session(
-    session_id: u32,
-    text: *const c_char,
-    out_request_id: *mut u32,
-) -> Result<(), CabiError> {
+fn submit_session(session_id: u32, text: *const c_char) -> Result<(), CabiError> {
     if session_id == 0 {
         return Err(CabiError::InvalidArgument);
     }
-    let request_id = submit_owned(
-        SessionId::new(session_id),
-        SubmitInput {
-            text: required_string(text)?,
-        },
-        !out_request_id.is_null(),
-    )?;
-    if let Some(out_request_id) = unsafe { out_request_id.as_mut() } {
-        *out_request_id = request_id;
+    let text = required_string(text)?;
+    let session = {
+        let _guard = lock_runtime();
+        let runtime = runtime_mut()?;
+        runtime.agent.as_ref().ok_or(CabiError::InvalidState)?;
+        get_open_session_locked(runtime, session_id)?.ok_or(CabiError::NotFound)?
+    };
+    futures_lite::future::block_on(session.control.submit(text))
+        .map_err(|_| CabiError::InvalidState)
+}
+
+fn session_open(session_id: u32) -> Result<(), CabiError> {
+    if session_id == 0 {
+        return Err(CabiError::InvalidArgument);
     }
+    let _guard = lock_runtime();
+    let runtime = runtime_mut()?;
+    let agent = runtime.agent.as_ref().ok_or(CabiError::InvalidState)?;
+    if open_sessions(runtime).contains_key(&session_id) {
+        return Err(CabiError::InvalidState);
+    }
+    let (control, stream) = agent
+        .open_session(SessionId::new(session_id))
+        .map_err(open_session_error)?;
+    open_sessions(runtime).insert(
+        session_id,
+        Arc::new(OpenSession {
+            stream: Mutex::new(stream),
+            control,
+            terminal: AtomicBool::new(false),
+        }),
+    );
     Ok(())
 }
 
 fn session_create(out_session_id: *mut u32) -> Result<(), CabiError> {
     let out_session_id = unsafe { out_session_id.as_mut() }.ok_or(CabiError::InvalidArgument)?;
-    let sender = runtime_sender()?;
-    let (reply, receiver) = mpsc::channel();
-    sender
-        .try_send(RuntimeCommand::CreateSession { reply })
-        .map_err(|_| CabiError::InvalidState)?;
-    let session = receiver.recv().map_err(|_| CabiError::InvalidState)??;
-    *out_session_id = session.0;
+    let _guard = lock_runtime();
+    let runtime = runtime_mut()?;
+    let agent = runtime.agent.as_ref().ok_or(CabiError::InvalidState)?;
+    *out_session_id = agent.new_session().0;
     Ok(())
 }
 
@@ -430,12 +353,12 @@ fn session_list(
         return Err(CabiError::InvalidArgument);
     }
 
-    let sender = runtime_sender()?;
-    let (reply, receiver) = mpsc::channel();
-    sender
-        .try_send(RuntimeCommand::ListSessions { reply })
-        .map_err(|_| CabiError::InvalidState)?;
-    let sessions = receiver.recv().map_err(|_| CabiError::InvalidState)??;
+    let sessions = {
+        let _guard = lock_runtime();
+        let runtime = runtime_mut()?;
+        let agent = runtime.agent.as_ref().ok_or(CabiError::InvalidState)?;
+        agent.list_sessions()
+    };
     *out_count = sessions.len();
     if capacity < sessions.len() {
         return Err(CabiError::InvalidSize);
@@ -451,349 +374,171 @@ fn session_list(
     Ok(())
 }
 
-fn session_delete(session_id: u32) -> Result<(), CabiError> {
+fn session_close(session_id: u32) -> Result<(), CabiError> {
     if session_id == 0 {
         return Err(CabiError::InvalidArgument);
     }
-
-    let sender = runtime_sender()?;
-    let (reply, receiver) = mpsc::channel();
-    sender
-        .try_send(RuntimeCommand::DeleteSession {
-            session: SessionId::new(session_id),
-            reply,
-        })
-        .map_err(|_| CabiError::InvalidState)?;
-    receiver.recv().map_err(|_| CabiError::InvalidState)?
-}
-
-fn submit_owned(
-    session: SessionId,
-    input: SubmitInput,
-    store_response: bool,
-) -> Result<u32, CabiError> {
-    let (sender, request_id) = runtime_submit_sender()?;
-    let (reply, receiver) = mpsc::channel();
-    sender
-        .try_send(RuntimeCommand::Submit {
-            request_id,
-            session,
-            input,
-            store_response,
-            reply,
-        })
-        .map_err(|_| CabiError::InvalidState)?;
-    receiver.recv().map_err(|_| CabiError::InvalidState)??;
-    Ok(request_id)
+    let session = get_open_session(session_id)?.ok_or(CabiError::NotFound)?;
+    futures_lite::future::block_on(session.control.close_session())
+        .map_err(|_| CabiError::InvalidState)
 }
 
 fn receive(
     session_id: u32,
-    request_id: u32,
-    out_response: *mut ClawAgentResponse,
+    out_event: *mut ClawAgentEvent,
     timeout_ms: u32,
 ) -> Result<(), CabiError> {
-    if session_id == 0 || request_id == 0 {
+    if session_id == 0 {
         return Err(CabiError::InvalidArgument);
     }
-    let out_response = unsafe { out_response.as_mut() }.ok_or(CabiError::InvalidArgument)?;
-    let response = runtime_responses()?.receive(session_id, request_id, timeout_ms)?;
-    write_response(out_response, response)
-}
+    let out_event = unsafe { out_event.as_mut() }.ok_or(CabiError::InvalidArgument)?;
 
-fn run_worker(
-    config: RuntimeConfig,
-    responses: Arc<ResponseStore>,
-    receiver: Receiver<RuntimeCommand>,
-    ready: mpsc::Sender<Result<(), CabiError>>,
-) {
-    executor::run(worker_loop(config, responses, receiver, ready));
-}
+    let Some(session) = get_open_session(session_id)? else {
+        return Err(CabiError::NotFound);
+    };
+    if session.terminal.load(Ordering::Acquire) {
+        return Err(CabiError::Timeout);
+    }
 
-async fn worker_loop(
-    config: RuntimeConfig,
-    responses: Arc<ResponseStore>,
-    receiver: Receiver<RuntimeCommand>,
-    ready: mpsc::Sender<Result<(), CabiError>>,
-) {
-    // `async_channel::Receiver` is `!Unpin` (it holds a pinned event listener), so
-    // it must be pinned once before it can be polled as a `Stream` below.
-    let mut receiver = core::pin::pin!(receiver);
-    let mut state = match RuntimeState::new(config, responses) {
-        Ok(state) => state,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
+    let next = {
+        let mut stream = session
+            .stream
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if session.terminal.load(Ordering::Acquire) {
+            return Err(CabiError::Timeout);
+        }
+        if timeout_ms == 0 {
+            next_ready(&mut stream)
+        } else {
+            next_within(&mut stream, timeout_ms)
         }
     };
-    if let Err(error) = state.start() {
-        let _ = ready.send(Err(error));
-        return;
+
+    match next {
+        Some(event) => {
+            let terminal = event.is_terminal();
+            write_event(out_event, event)?;
+            if terminal {
+                session.terminal.store(true, Ordering::Release);
+                remove_open_session(session_id, &session);
+            }
+            Ok(())
+        }
+        None => Err(CabiError::Timeout),
     }
-    let _ = ready.send(Ok(()));
+}
 
-    let mut inflight = VecDeque::new();
-    let mut receiver_open = true;
-    let mut stop_reply: Option<mpsc::Sender<Result<(), CabiError>>> = None;
+fn session_interrupt(session_id: u32) -> Result<(), CabiError> {
+    if session_id == 0 {
+        return Err(CabiError::InvalidArgument);
+    }
+    let session = get_open_session(session_id)?.ok_or(CabiError::NotFound)?;
+    if session.terminal.load(Ordering::Acquire) {
+        return Err(CabiError::NotFound);
+    }
+    futures_lite::future::block_on(session.control.interrupt()).map_err(|_| CabiError::InvalidState)
+}
 
+fn session_cancel(session_id: u32) -> Result<(), CabiError> {
+    if session_id == 0 {
+        return Err(CabiError::InvalidArgument);
+    }
+    let session = get_open_session(session_id)?.ok_or(CabiError::NotFound)?;
+    if session.terminal.load(Ordering::Acquire) {
+        return Err(CabiError::NotFound);
+    }
+    futures_lite::future::block_on(session.control.cancel()).map_err(|_| CabiError::InvalidState)
+}
+
+/// Pull the next surfaced event already buffered on the stream without blocking.
+/// Returns `None` when nothing is ready yet; skips bracket/meta events; maps a
+/// closed stream to [`FfiEvent::Done`].
+fn next_ready(stream: &mut SessionEventStream) -> Option<FfiEvent> {
+    let waker = Waker::from(Arc::new(NoopWake));
+    let mut context = Context::from_waker(&waker);
     loop {
-        if stop_reply.is_some() && inflight.is_empty() {
-            let result = state.stop();
-            if let Some(reply) = stop_reply.take() {
-                let _ = reply.send(result);
-            }
-            return;
-        }
-        if !receiver_open && inflight.is_empty() {
-            let _ = state.stop();
-            return;
-        }
-
-        let recv = receiver_open.then(|| receiver.as_mut());
-        match (WorkerPoll {
-            inflight: &mut inflight,
-            recv,
-        })
-        .await
-        {
-            WorkerEvent::InflightDone(completed) => {
-                if completed.store_response {
-                    state.finish_response(completed.response);
+        match Pin::new(&mut *stream).poll_next(&mut context) {
+            Poll::Ready(Some(event)) => {
+                if let Some(mapped) = map_event(event) {
+                    return Some(mapped);
                 }
             }
-            WorkerEvent::Command(Some(RuntimeCommand::Submit {
-                request_id,
-                session,
-                input,
-                store_response,
-                reply,
-            })) => {
-                if stop_reply.is_some() {
-                    let _ = reply.send(Err(CabiError::InvalidState));
-                } else if let Some(future) =
-                    state.start_submit(request_id, session, input, store_response, reply)
-                {
-                    inflight.push_back(future);
-                }
-            }
-            WorkerEvent::Command(Some(RuntimeCommand::CreateSession { reply })) => {
-                if stop_reply.is_some() {
-                    let _ = reply.send(Err(CabiError::InvalidState));
-                } else {
-                    let _ = reply.send(Ok(state.agent.new_session()));
-                }
-            }
-            WorkerEvent::Command(Some(RuntimeCommand::ListSessions { reply })) => {
-                if stop_reply.is_some() {
-                    let _ = reply.send(Err(CabiError::InvalidState));
-                } else {
-                    let _ = reply.send(Ok(state.agent.list_sessions()));
-                }
-            }
-            WorkerEvent::Command(Some(RuntimeCommand::DeleteSession { session, reply })) => {
-                if stop_reply.is_some() {
-                    let _ = reply.send(Err(CabiError::InvalidState));
-                } else {
-                    let _ = reply.send(
-                        state
-                            .agent
-                            .delete_session(session)
-                            .map_err(|_| CabiError::NotFound),
-                    );
-                }
-            }
-            WorkerEvent::Command(Some(RuntimeCommand::Stop { reply })) => {
-                stop_reply = Some(reply);
-            }
-            WorkerEvent::Command(None) => {
-                receiver_open = false;
-            }
+            Poll::Ready(None) => return Some(FfiEvent::Closed),
+            Poll::Pending => return None,
         }
     }
 }
 
-impl RuntimeState {
-    fn new(config: RuntimeConfig, responses: Arc<ResponseStore>) -> Result<Self, CabiError> {
-        let agent = Rc::new(AgentSystem::new(config.api, config.persistence)?);
-        register_capability_tools(agent.tool_registry())?;
-        Ok(Self { agent, responses })
-    }
-
-    fn start(&self) -> Result<(), CabiError> {
-        self.agent.start_all()?;
-        Ok(())
-    }
-
-    fn stop(&self) -> Result<(), CabiError> {
-        self.agent.stop_all()?;
-        Ok(())
-    }
-
-    fn finish_response(&self, response: SubmitResponse) {
-        self.responses.finish(response);
-    }
-
-    fn start_submit(
-        &mut self,
-        request_id: u32,
-        session: SessionId,
-        input: SubmitInput,
-        store_response: bool,
-        reply: mpsc::Sender<Result<(), CabiError>>,
-    ) -> Option<InflightSubmit> {
-        match self.build_submit(request_id, session, input) {
-            Ok(submit) => {
-                let _ = reply.send(Ok(()));
-                Some(Box::pin(
-                    async move { run_submit(submit, store_response).await },
-                ))
+/// Pull the next surfaced event, waiting up to `timeout_ms`. Returns `None` on
+/// timeout (the stream is retained for a later `receive`); skips bracket/meta
+/// events; maps a closed stream to [`FfiEvent::Done`].
+fn next_within(stream: &mut SessionEventStream, timeout_ms: u32) -> Option<FfiEvent> {
+    let abort = AtomicBool::new(false);
+    let mut timer = EspIdfTimer;
+    futures_lite::future::block_on(async {
+        let pull = async {
+            loop {
+                match stream.next().await {
+                    Some(event) => {
+                        if let Some(mapped) = map_event(event) {
+                            return Some(mapped);
+                        }
+                    }
+                    None => return Some(FfiEvent::Closed),
+                }
             }
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                None
-            }
-        }
-    }
-
-    fn build_submit(
-        &mut self,
-        request_id: u32,
-        session: SessionId,
-        input: SubmitInput,
-    ) -> Result<SubmitTask, CabiError> {
-        if !self.agent.list_sessions().contains(&session) {
-            return Err(CabiError::NotFound);
-        }
-        let capability_context = CapabilityContextData {
-            request_id,
-            ..CapabilityContextData::default()
         };
-        Ok(SubmitTask {
-            request_id,
-            agent: Rc::clone(&self.agent),
-            session,
-            text: input.text,
-            capability_context,
-        })
-    }
-}
-
-struct SubmitTask {
-    request_id: u32,
-    agent: DeviceAgent,
-    session: SessionId,
-    text: String,
-    capability_context: CapabilityContextData,
-}
-
-async fn run_submit(task: SubmitTask, store_response: bool) -> CompletedSubmit {
-    let request_id = task.request_id;
-    let session_id = task.session.0;
-    let context = task.capability_context.clone();
-    let result: Result<String, CabiError> = with_capability_context(context, async move {
-        let output = task
-            .agent
-            .submit(task.session, task.text, DeliveryKind::Interrupt)
-            .await?;
-        let text = response_text(&output);
-        Ok(text)
+        let timeout = async {
+            let _ = timer
+                .sleep(
+                    Duration::from_millis(u64::from(timeout_ms)),
+                    Cancel::new(&abort),
+                )
+                .await;
+            None::<FfiEvent>
+        };
+        futures_lite::future::or(pull, timeout).await
     })
-    .await;
-    CompletedSubmit {
-        store_response,
-        response: match result {
-            Ok(text) => SubmitResponse {
-                request_id,
-                session_id,
-                status: ResponseStatus::Ok,
-                text,
-                error_message: String::new(),
-            },
-            Err(error) => SubmitResponse {
-                request_id,
-                session_id,
-                status: ResponseStatus::Error,
-                text: String::new(),
-                error_message: error.to_string(),
-            },
-        },
-    }
 }
 
-struct WorkerPoll<'a> {
-    inflight: &'a mut VecDeque<InflightSubmit>,
-    recv: Option<Pin<&'a mut Receiver<RuntimeCommand>>>,
+struct NoopWake;
+
+impl Wake for NoopWake {
+    fn wake(self: Arc<Self>) {}
 }
 
-impl Future for WorkerPoll<'_> {
-    type Output = WorkerEvent;
+fn get_open_session(session_id: u32) -> Result<Option<Arc<OpenSession>>, CabiError> {
+    let _guard = lock_runtime();
+    let runtime = runtime_mut()?;
+    get_open_session_locked(runtime, session_id)
+}
 
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let count = self.inflight.len();
-        for _ in 0..count {
-            let Some(mut future) = self.inflight.pop_front() else {
-                break;
-            };
-            if let Poll::Ready(completed) = future.as_mut().poll(context) {
-                return Poll::Ready(WorkerEvent::InflightDone(completed));
-            }
-            self.inflight.push_back(future);
-        }
+fn get_open_session_locked(
+    runtime: &RuntimeController,
+    session_id: u32,
+) -> Result<Option<Arc<OpenSession>>, CabiError> {
+    Ok(open_sessions(runtime).get(&session_id).cloned())
+}
 
-        // Poll the command `Receiver` as a `Stream`: `Some(cmd)` for a queued
-        // command, `None` once every sender has dropped (same "closed" signal the
-        // old channel gave).
-        match self.recv.as_mut() {
-            Some(receiver) => receiver.as_mut().poll_next(context).map(WorkerEvent::Command),
-            None => Poll::Pending,
+fn remove_open_session(session_id: u32, session: &Arc<OpenSession>) {
+    let _guard = lock_runtime();
+    if let Ok(runtime) = runtime_mut() {
+        let mut sessions = open_sessions(runtime);
+        if sessions
+            .get(&session_id)
+            .is_some_and(|stored| Arc::ptr_eq(stored, session))
+        {
+            sessions.remove(&session_id);
         }
     }
 }
 
-fn stop_worker(sender: Sender<RuntimeCommand>, worker: WorkerHandle) -> Result<(), CabiError> {
-    let (reply, receiver) = mpsc::channel();
-    let result = match sender.try_send(RuntimeCommand::Stop { reply }) {
-        Ok(()) => receiver.recv().map_err(|_| CabiError::InvalidState)?,
-        Err(_) => Err(CabiError::InvalidState),
-    };
-    drop(sender);
-    worker.join();
-    result
-}
-
-fn take_running() -> Result<Option<(Sender<RuntimeCommand>, WorkerHandle)>, CabiError> {
-    let _guard = lock_runtime();
-    let runtime = runtime_mut()?;
-    let Some(sender) = runtime.sender.take() else {
-        return Ok(None);
-    };
-    let Some(worker) = runtime.worker.take() else {
-        return Ok(None);
-    };
-    Ok(Some((sender, worker)))
-}
-
-fn runtime_submit_sender() -> Result<(Sender<RuntimeCommand>, u32), CabiError> {
-    let _guard = lock_runtime();
-    let runtime = runtime_mut()?;
-    let sender = runtime.sender.clone().ok_or(CabiError::InvalidState)?;
-    let request_id = runtime.next_request_id.fetch_add(1, Ordering::AcqRel);
-    if request_id == 0 {
-        return Err(CabiError::InvalidState);
-    }
-    Ok((sender, request_id))
-}
-
-fn runtime_sender() -> Result<Sender<RuntimeCommand>, CabiError> {
-    let _guard = lock_runtime();
-    let runtime = runtime_mut()?;
-    runtime.sender.clone().ok_or(CabiError::InvalidState)
-}
-
-fn runtime_responses() -> Result<Arc<ResponseStore>, CabiError> {
-    let _guard = lock_runtime();
-    let runtime = runtime_mut()?;
-    Ok(Arc::clone(&runtime.responses))
+fn open_sessions(runtime: &RuntimeController) -> MutexGuard<'_, HashMap<u32, Arc<OpenSession>>> {
+    runtime
+        .sessions
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
 }
 
 fn runtime_mut() -> Result<&'static mut RuntimeController, CabiError> {
@@ -804,45 +549,41 @@ fn runtime_mut() -> Result<&'static mut RuntimeController, CabiError> {
     Ok(unsafe { &mut *ptr })
 }
 
-fn response_text(output: &DriveOutput) -> String {
-    let mut text = String::new();
-    for reply in &output.replies {
-        if reply.text.trim().is_empty() {
-            continue;
-        }
-        if !text.is_empty() {
-            text.push_str("\n\n");
-        }
-        text.push_str(&reply.text);
-    }
-    text
-}
-
-fn write_response(
-    out_response: &mut ClawAgentResponse,
-    response: SubmitResponse,
-) -> Result<(), CabiError> {
-    let text = cstring_raw(&response.text)?;
-    let error_message = cstring_raw(&response.error_message)?;
-    *out_response = ClawAgentResponse {
-        status: match response.status {
-            ResponseStatus::Ok => CLAW_AGENT_RESPONSE_STATUS_OK,
-            ResponseStatus::Error => CLAW_AGENT_RESPONSE_STATUS_ERROR,
-        },
+/// Marshal one [`FfiEvent`] into the C event struct: content events fill `text`,
+/// an error fills `error_message`, and the rest stay null.
+fn write_event(out_event: &mut ClawAgentEvent, event: FfiEvent) -> Result<(), CabiError> {
+    let (kind, text, error_message) = match event {
+        FfiEvent::Output(text) => (CLAW_AGENT_EVENT_KIND_OUTPUT, Some(text), None),
+        FfiEvent::Reasoning(text) => (CLAW_AGENT_EVENT_KIND_REASONING, Some(text), None),
+        FfiEvent::Tools(text) => (CLAW_AGENT_EVENT_KIND_TOOLS, Some(text), None),
+        FfiEvent::Done => (CLAW_AGENT_EVENT_KIND_DONE, None, None),
+        FfiEvent::Error(message) => (CLAW_AGENT_EVENT_KIND_ERROR, None, Some(message)),
+        FfiEvent::Closed => (CLAW_AGENT_EVENT_KIND_CLOSED, None, None),
+    };
+    let text = match text {
+        Some(value) => cstring_raw(&value)?,
+        None => ptr::null_mut(),
+    };
+    let error_message = match error_message {
+        Some(value) => cstring_raw(&value)?,
+        None => ptr::null_mut(),
+    };
+    *out_event = ClawAgentEvent {
+        kind,
         text,
         error_message,
     };
     Ok(())
 }
 
-fn free_response(response: *mut ClawAgentResponse) {
-    let Some(response) = (unsafe { response.as_mut() }) else {
+fn free_event(event: *mut ClawAgentEvent) {
+    let Some(event) = (unsafe { event.as_mut() }) else {
         return;
     };
-    free_cstring(response.text);
-    free_cstring(response.error_message);
-    response.text = ptr::null_mut();
-    response.error_message = ptr::null_mut();
+    free_cstring(event.text);
+    free_cstring(event.error_message);
+    event.text = ptr::null_mut();
+    event.error_message = ptr::null_mut();
 }
 
 fn cstring_raw(value: &str) -> Result<*mut c_char, CabiError> {
@@ -873,6 +614,15 @@ fn optional_string(ptr: *const c_char) -> Result<Option<String>, CabiError> {
     Ok(Some(text.to_owned()))
 }
 
+fn open_session_error(error: AgentError) -> CabiError {
+    match error {
+        AgentError::OpenSession(OpenSessionError::SessionNotFound(_)) => CabiError::NotFound,
+        AgentError::OpenSession(OpenSessionError::AlreadyOpen(_)) => CabiError::InvalidState,
+        AgentError::OpenSession(OpenSessionError::WorkerStopped) => CabiError::InvalidState,
+        other => CabiError::Agent(other),
+    }
+}
+
 fn lock_runtime() -> MutexGuard<'static, ()> {
     RUNTIME_LOCK
         .lock()
@@ -900,8 +650,6 @@ enum CabiError {
     #[error("timeout")]
     Timeout,
     #[error(transparent)]
-    Thread(#[from] std::io::Error),
-    #[error(transparent)]
     Agent(#[from] AgentError),
     #[error(transparent)]
     Tool(#[from] claw_tool::ToolInvokeError),
@@ -917,7 +665,7 @@ impl CabiError {
             Self::InvalidSize => ESP_ERR_INVALID_SIZE,
             Self::NotFound => ESP_ERR_NOT_FOUND,
             Self::Timeout => ESP_ERR_TIMEOUT,
-            Self::Thread(_) | Self::Agent(_) | Self::Tool(_) | Self::CapTool(_) => ESP_FAIL,
+            Self::Agent(_) | Self::Tool(_) | Self::CapTool(_) => ESP_FAIL,
         }
     }
 }
