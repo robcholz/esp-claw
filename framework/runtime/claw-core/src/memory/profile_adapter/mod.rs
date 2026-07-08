@@ -14,8 +14,6 @@ mod tools;
 
 use self::tools::profile_tools;
 
-const PROFILE_ADAPTER_ID: &str = "profile";
-
 /// Whether this adapter exposes profile mutation tools to its agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProfileTools {
@@ -64,10 +62,6 @@ impl<F: ClawFs + 'static> ProfileContextAdapter<F> {
 }
 
 impl<F: ClawFs + 'static> ContextAdapter for ProfileContextAdapter<F> {
-    fn id(&self) -> &str {
-        PROFILE_ADAPTER_ID
-    }
-
     fn contribute(&mut self, _input: ContextAdapterInput<'_>, output: &mut ContextSink<'_>) {
         for document in ProfileDocument::all() {
             self.contribute_document(document, output);
@@ -97,7 +91,6 @@ mod tests {
 
     use claw_context::Context;
     use claw_interface::MemFs;
-    use claw_memory::ProfileConfig;
     use serde_json::Value;
 
     use super::*;
@@ -123,7 +116,7 @@ mod tests {
     #[test]
     fn contributes_profile_documents_in_context_order() {
         MemFs::new();
-        let store = ProfileStore::<MemFs>::new(ProfileConfig::new("/memory"));
+        let store = ProfileStore::<MemFs>::new("/memory");
         store.replace(ProfileDocument::UserProfile, "USER").unwrap();
         store.replace(ProfileDocument::Soul, "SOUL").unwrap();
         store
@@ -143,7 +136,7 @@ mod tests {
     #[test]
     fn missing_document_clears_existing_block() {
         MemFs::new();
-        let store = ProfileStore::<MemFs>::new(ProfileConfig::new("/memory"));
+        let store = ProfileStore::<MemFs>::new("/memory");
         let mut adapter = ProfileContextAdapter::new(store, false);
         let mut context = Context::new();
         context.with(Block::new(BlockKind::Soul, "OLD"));
