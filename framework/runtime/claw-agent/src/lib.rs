@@ -10,7 +10,7 @@ use std::sync::Arc;
 use claw_api::ClawApiConfig;
 pub use claw_core::{
     IterationId, OpenSessionError, SessionControl, SessionControlError, SessionEvent,
-    SessionEventStream, SessionId, TurnCause,
+    SessionEventStream, SessionId, TurnCause, TurnId,
 };
 use claw_core::{Orchestrator, OrchestratorBuildError};
 use claw_interface::{ClawExecutor, ClawFs, ClawHttp, ClawThread, ClawTimer, FsError};
@@ -27,42 +27,18 @@ pub type AgentResult<T> = Result<T, AgentError>;
 /// factory scans to populate every agent's skill catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentPersistenceConfig {
-    dir: String,
+    pub persistence_root: String,
     /// Skill roots in priority order (e.g. DATA before SYSTEM). Empty means no
     /// filesystem skills are loaded.
-    skill_roots: Vec<String>,
-}
-
-impl AgentPersistenceConfig {
-    /// Build storage config from the required root directory. No skill roots are
-    /// attached; use [`AgentPersistenceConfig::with_skill_roots`] to add them.
-    pub fn new(dir: &str) -> Self {
-        Self {
-            dir: dir.to_string(),
-            skill_roots: Vec::new(),
-        }
-    }
-
-    /// Attach the skill roots the factory scans, in priority order.
-    #[must_use]
-    pub fn with_skill_roots(mut self, skill_roots: Vec<String>) -> Self {
-        self.skill_roots = skill_roots;
-        self
-    }
+    pub skill_roots: Vec<String>,
 }
 
 /// What can go wrong while building or driving an [`AgentSystem`].
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
-    /// No storage directory was provided.
-    #[error("agent storage directory is required")]
-    MissingPersistenceDir,
-    /// The dedicated extraction LLM client failed to init.
-    #[error("failed to initialize the extraction LLM client: {0}")]
-    ExtractionLlm(String),
-    /// A long-term memory journal exists but could not be read at startup.
-    #[error("failed to load long-term memory: {0}")]
-    LongTermInit(String),
+    /// Building the core orchestrator failed.
+    #[error(transparent)]
+    Orchestrator(#[from] OrchestratorBuildError),
     /// The tool registry failed.
     #[error(transparent)]
     Tool(#[from] ToolRegistryError),
@@ -76,79 +52,56 @@ pub enum AgentError {
         #[source]
         source: FsError,
     },
-    /// The orchestrator's drive worker could not be started.
-    #[error("failed to start the orchestrator worker: {0}")]
-    Worker(String),
-}
-
-impl From<OrchestratorBuildError> for AgentError {
-    fn from(error: OrchestratorBuildError) -> Self {
-        match error {
-            OrchestratorBuildError::MissingPersistenceDir => Self::MissingPersistenceDir,
-            OrchestratorBuildError::ExtractionLlm(message) => Self::ExtractionLlm(message),
-            OrchestratorBuildError::LongTermInit(message) => Self::LongTermInit(message),
-            OrchestratorBuildError::Worker(message) => Self::Worker(message),
-        }
-    }
 }
 
 /// A ready-to-drive agent runtime.
 ///
-/// The `F`/`H`/`Timer` backends select which concrete filesystem, HTTP, and timer
-/// the orchestrator's drive worker uses; they are only needed at construction, so
-/// they are held as a marker (the built [`Orchestrator`] handle is backend-erased
-/// and `Send + Sync`).
-pub struct AgentSystem<F, H, Timer>
+/// The `Filesystem`/`Http`/`Timer` backends select which concrete filesystem,
+/// HTTP, and timer the orchestrator's drive worker uses; they are only needed at
+/// construction, so they are held as a marker (the built [`Orchestrator`] handle
+/// is backend-erased and `Send + Sync`).
+pub struct AgentSystem<Filesystem, Http, Timer>
 where
-    F: ClawFs + Clone + Default + 'static,
-    H: ClawHttp + Default + 'static,
+    Filesystem: ClawFs + Clone + Default + 'static,
+    Http: ClawHttp + Default + 'static,
     Timer: ClawTimer + Default + 'static,
 {
     tools: Arc<ToolRegistry>,
     orchestrator: Orchestrator,
-    _marker: PhantomData<fn() -> (F, H, Timer)>,
+    _marker: PhantomData<fn() -> (Filesystem, Http, Timer)>,
 }
 
-impl<F, H, Timer> AgentSystem<F, H, Timer>
+impl<Filesystem, Http, Timer> AgentSystem<Filesystem, Http, Timer>
 where
-    F: ClawFs + Clone + Default + 'static,
-    H: ClawHttp + Default + 'static,
+    Filesystem: ClawFs + Clone + Default + 'static,
+    Http: ClawHttp + Default + 'static,
     Timer: ClawTimer + Default + 'static,
 {
     /// Build a fully injectable agent system, spawning the orchestrator's drive
-    /// worker via the [`ClawThread`] policy `T` (`StdThread` on host,
+    /// worker via the [`ClawThread`] policy `Thread` (`StdThread` on host,
     /// `EspIdfThread` on device) and driving its `!Send` engine with the injected
-    /// [`ClawExecutor`] `E` (`TokioExecutor` on host, `EspIdfExecutor` on device).
+    /// [`ClawExecutor`] `Executor` (`TokioExecutor` on host,
+    /// `EspIdfExecutor` on device).
     /// Both are zero-sized policies selected purely by type parameter, like the
-    /// `F`/`H`/`Timer` backends.
+    /// `Filesystem`/`Http`/`Timer` backends.
     ///
     /// # Errors
     ///
     /// Returns [`AgentError`] when storage cleanup or orchestrator construction fails.
-    pub fn new<T, E>(
+    pub fn new<Thread, Executor>(
         llm_config: ClawApiConfig,
         persistence: AgentPersistenceConfig,
     ) -> AgentResult<Self>
     where
-        T: ClawThread,
-        E: ClawExecutor + 'static,
+        Thread: ClawThread,
+        Executor: ClawExecutor + 'static,
     {
-        let AgentPersistenceConfig {
-            dir: persistence_dir,
-            skill_roots,
-        } = persistence;
-        if persistence_dir.trim().is_empty() {
-            return Err(AgentError::MissingPersistenceDir);
-        }
-        let storage = F::default();
-        clear_storage_tree(&storage, &persistence_dir)?;
-
         let tools = Arc::new(ToolRegistry::new());
-        let orchestrator = Orchestrator::new::<F, H, Timer, T, E>(
+        let orchestrator = Orchestrator::new::<Filesystem, Http, Timer, Thread, Executor>(
             Arc::clone(&tools),
             llm_config,
-            persistence_dir,
-            skill_roots,
+            persistence.persistence_root,
+            persistence.skill_roots,
         )?;
 
         Ok(Self {
@@ -209,6 +162,19 @@ where
     pub fn list_sessions(&self) -> Vec<SessionId> {
         self.orchestrator.session_list()
     }
+
+    /// Delete a live conversation session.
+    ///
+    /// If the session is currently open, its event stream receives
+    /// [`SessionEvent::Closed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionControlError`] when the session is already gone or the
+    /// orchestrator worker is stopped.
+    pub fn delete_session(&self, session: SessionId) -> Result<(), SessionControlError> {
+        self.orchestrator.session_delete(session)
+    }
 }
 
 #[cfg(feature = "host-backends")]
@@ -220,36 +186,6 @@ impl AgentSystem<DiskFs, RealHttp, TokioTimer> {
     /// Returns [`AgentError`] when construction fails.
     pub fn on_disk(llm: ClawApiConfig, persistence: AgentPersistenceConfig) -> AgentResult<Self> {
         Self::new::<StdThread, TokioExecutor>(llm, persistence)
-    }
-}
-
-fn join_storage_path(parent: &str, child: &str) -> String {
-    if parent == "/" {
-        return format!("/{child}");
-    }
-    let parent = parent.trim_end_matches('/');
-    if parent.is_empty() {
-        child.to_string()
-    } else {
-        format!("{parent}/{child}")
-    }
-}
-
-fn clear_storage_tree<F: ClawFs>(fs: &F, path: &str) -> AgentResult<()> {
-    match fs.list_dir(path) {
-        Ok(entries) => {
-            for entry in entries {
-                let child = join_storage_path(path, &entry);
-                clear_storage_tree(fs, &child)?;
-            }
-            let _ = fs.remove(path);
-            Ok(())
-        }
-        Err(FsError::NotFound) => Ok(()),
-        Err(source) => Err(AgentError::StorageClear {
-            path: path.to_string(),
-            source,
-        }),
     }
 }
 
@@ -351,9 +287,23 @@ mod tests {
         block_on(async move {
             let mut collected = Vec::new();
             while let Some(event) = events.next().await {
-                let ended = event == SessionEvent::TurnEnded;
+                let ended = matches!(event, SessionEvent::TurnEnded { .. });
                 collected.push(event);
                 if ended {
+                    break;
+                }
+            }
+            collected
+        })
+    }
+
+    fn drain_until_closed(events: &mut SessionEventStream) -> Vec<SessionEvent> {
+        block_on(async move {
+            let mut collected = Vec::new();
+            while let Some(event) = events.next().await {
+                let closed = event == SessionEvent::Closed;
+                collected.push(event);
+                if closed {
                     break;
                 }
             }
@@ -374,10 +324,14 @@ mod tests {
         assert_eq!(
             events.first(),
             Some(&SessionEvent::TurnStarted {
+                turn: TurnId(1),
                 cause: TurnCause::UserSubmit
             })
         );
-        assert_eq!(events.last(), Some(&SessionEvent::TurnEnded));
+        assert_eq!(
+            events.last(),
+            Some(&SessionEvent::TurnEnded { turn: TurnId(1) })
+        );
         let outputs: Vec<&str> = events
             .iter()
             .filter_map(|event| match event {
@@ -445,10 +399,14 @@ mod tests {
         assert!(matches!(
             events.first(),
             Some(SessionEvent::TurnStarted {
+                turn: TurnId(1),
                 cause: TurnCause::UserSubmit
             })
         ));
-        assert_eq!(events.last(), Some(&SessionEvent::TurnEnded));
+        assert_eq!(
+            events.last(),
+            Some(&SessionEvent::TurnEnded { turn: TurnId(1) })
+        );
     }
 
     #[test]
@@ -459,39 +417,53 @@ mod tests {
         let (control, mut events) = system.open_session(session).unwrap();
 
         block_on(async {
-            control.submit("delete me").await.unwrap();
+            control.submit("close me").await.unwrap();
             control.close_session().await.unwrap();
         });
-        let events = block_on(async {
-            let mut collected = Vec::new();
-            while let Some(event) = events.next().await {
-                let closed = event == SessionEvent::Closed;
-                collected.push(event);
-                if closed {
-                    break;
-                }
-            }
-            collected
-        });
+        let events = drain_until_closed(&mut events);
 
         assert_eq!(events.last(), Some(&SessionEvent::Closed));
         assert!(
             !events
                 .iter()
                 .any(|event| matches!(event, SessionEvent::Output { .. })),
-            "deleted stream should be cancelled without output: {events:?}"
+            "closed stream should be cancelled without output: {events:?}"
         );
+        assert!(system.list_sessions().contains(&session));
         assert!(
             block_on(control.submit("after close")).is_err(),
-            "closed session should reject new submits"
+            "closed control should reject new submits"
         );
+    }
+
+    #[test]
+    fn delete_session_removes_session_and_closes_open_stream() {
+        let _script = SharedScriptHttp::serialize();
+        let system = test_system(vec![]);
+        let session = system.new_session();
+        let (_control, mut events) = system.open_session(session).unwrap();
+
+        system.delete_session(session).unwrap();
+        let events = drain_until_closed(&mut events);
+
+        assert_eq!(events.last(), Some(&SessionEvent::Closed));
+        assert!(!system.list_sessions().contains(&session));
+        assert!(matches!(
+            system.open_session(session),
+            Err(AgentError::OpenSession(OpenSessionError::SessionNotFound(
+                missing
+            ))) if missing == session
+        ));
     }
 
     fn test_system(bodies: Vec<String>) -> TestSystem {
         install_script(bodies);
         TestSystem::new::<StdThread, TokioExecutor>(
             llm_config(),
-            AgentPersistenceConfig::new("/mem"),
+            AgentPersistenceConfig {
+                persistence_root: "/mem".to_string(),
+                skill_roots: Vec::new(),
+            },
         )
         .unwrap()
     }
@@ -500,7 +472,10 @@ mod tests {
         install_script(bodies);
         SlowTestSystem::new::<StdThread, TokioExecutor>(
             llm_config(),
-            AgentPersistenceConfig::new("/mem"),
+            AgentPersistenceConfig {
+                persistence_root: "/mem".to_string(),
+                skill_roots: Vec::new(),
+            },
         )
         .unwrap()
     }

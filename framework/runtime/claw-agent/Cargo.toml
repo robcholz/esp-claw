@@ -33,14 +33,16 @@ required-features = ["dev"]
 #   host-backends plus CLI/example dependencies.
 #
 # Nothing is enabled by default so library/device consumers must choose their
-# backend explicitly. Firmware uses `AgentSystem::<F, H, Timer>::new(...)` with
-# ESP-IDF backends injected by `claw-cabi`.
+# backend explicitly. Firmware uses
+# `AgentSystem::<Filesystem, Http, Timer>::new(...)` with ESP-IDF backends
+# injected by `claw-cabi`.
 default = []
 host-backends = [
     "claw-interface/host-backends",
 ]
 dev = [
     "host-backends",
+    "dep:claw-log",
     "dep:dotenvy",
     "dep:anyhow",
     "dep:tokio",
@@ -59,6 +61,7 @@ claw-memory = { path = "../claw-memory" }
 # host-target backends are pulled in only by `host-backends`/`dev`, so the device
 # build (via claw-cabi) stays free of reqwest/std-thread.
 claw-interface = { path = "../claw-interface" }
+claw-log = { path = "../claw-log", optional = true }
 thiserror = "2"
 # Dev-only: ergonomic errors for the `claw-agent-chat` bin and the examples.
 anyhow = { version = "1", optional = true }

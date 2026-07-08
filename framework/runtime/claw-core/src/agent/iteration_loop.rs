@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value;
+use tracing::Instrument as _;
 
 use claw_api::{ChatError, ChatRequest, ClawApiAsync, LlmResponse, RetryPolicy};
 use claw_interface::{Cancel, ClawHttp, ClawTimer};
@@ -18,8 +19,6 @@ use claw_tool::{
     ApprovalNeeded, RawToolInvocation, ToolGate, ToolInvocation, ToolRunOutcome, ToolRunner,
     ToolSetError, ToolSetHandle,
 };
-
-use claw_utils::TruncatedText;
 
 use crate::event::{EventSink, SessionEvent};
 
@@ -219,7 +218,8 @@ pub struct IterationLoop<'a, H: ClawHttp, Timer: ClawTimer> {
 impl<H: ClawHttp, Timer: ClawTimer> IterationLoop<'_, H, Timer> {
     /// Execute exactly one iteration: LLM chat → optional tool execution.
     pub async fn run(self, step: IterationStep<'_>) -> IterationResult {
-        run_one_iteration(self, step).await
+        let span = tracing::info_span!("iteration_loop", run.iteration = %step.iteration_id);
+        run_one_iteration(self, step).instrument(span).await
     }
 }
 
@@ -228,9 +228,6 @@ async fn run_one_iteration<H: ClawHttp, Timer: ClawTimer>(
     step: IterationStep<'_>,
 ) -> IterationResult {
     let iteration_id = step.iteration_id;
-    // One span per iteration; tool-call spans nest beneath it.
-    let _span =
-        tracing::info_span!("iteration_loop", conversation.iteration = %iteration_id).entered();
     // Open the iteration event bracket; the guard closes it (IterationEnded) on
     // every return path below.
     let events = loop_.events;
@@ -246,6 +243,7 @@ async fn run_one_iteration<H: ClawHttp, Timer: ClawTimer>(
         IterationCheckpoint::BeforeLlmHttp,
         AppendedMessages::empty(),
     ) {
+        tracing::warn!(name: "preempted", checkpoint = "before_llm_http");
         return Ok(IterationOutcome::Preempted(outcome));
     }
 
@@ -261,12 +259,14 @@ async fn run_one_iteration<H: ClawHttp, Timer: ClawTimer>(
         Ok(resp) => resp,
         Err(llm_err) => {
             if llm_http_preempted(loop_.interruption, &llm_err) {
+                tracing::warn!(name: "preempted", checkpoint = "in_llm_http_abort");
                 return Ok(IterationOutcome::Preempted(PreemptedOutcome {
                     iteration_id,
                     checkpoint: IterationCheckpoint::InLlmHttpAbort,
                     produced: AppendedMessages::empty(),
                 }));
             }
+            tracing::error!(name: "chat_failed", kind = "chat");
             return Err(IterationLoopError::Chat(llm_err));
         }
     };
@@ -285,24 +285,12 @@ async fn run_one_iteration<H: ClawHttp, Timer: ClawTimer>(
             IterationCheckpoint::AfterLlmBeforeTool,
             AppendedMessages::empty(),
         ) {
+            tracing::warn!(name: "preempted", checkpoint = "after_llm_before_tool");
             return Ok(IterationOutcome::Preempted(outcome));
         }
 
-        // Always emit a `toolcall` span so the trace keeps the consistent
-        // turn > agent > iteration_loop > toolcall shape. With no tool call this
-        // iteration, `tool=none` (and no `call_id`) marks the placeholder; a real
-        // call carries `tool=<name>,call_id=<id>` — same `tool=` key either way.
-        tracing::info_span!("toolcall", tool = "none").in_scope(|| {});
-
         let text = llm_response.text.clone().unwrap_or_default();
-        // Free-form model text goes in the message slot (after ` | `, line end):
-        // it may contain spaces/commas, which would break the `key=value` fields.
-        tracing::info!(
-            iteration = %iteration_id,
-            status = "done",
-            "{}",
-            TruncatedText::new(&text)
-        );
+        tracing::info!(name: "completed", output_bytes = text.len() as u64);
         return Ok(IterationOutcome::Completed(CompletedOutcome {
             iteration_id,
             kind: CompletedKind::PlainText(PlainTextOutcome {
@@ -318,10 +306,14 @@ async fn run_one_iteration<H: ClawHttp, Timer: ClawTimer>(
         IterationCheckpoint::AfterLlmBeforeTool,
         AppendedMessages::empty(),
     ) {
+        tracing::warn!(name: "preempted", checkpoint = "after_llm_before_tool");
         return Ok(IterationOutcome::Preempted(outcome));
     }
 
-    log_tool_call_names(iteration_id, &llm_response);
+    tracing::info!(
+        name: "tool_calls",
+        count = llm_response.tool_calls.len() as u64,
+    );
 
     // Tool names for this iteration. Only build the payload when the sink will
     // keep it (disabled subagent sinks would drop the clones).
@@ -336,6 +328,14 @@ async fn run_one_iteration<H: ClawHttp, Timer: ClawTimer>(
     }
 
     if let Err(err) = append_assistant_tool_calls(&mut appended.0, &llm_response) {
+        let kind = match &err {
+            IterationLoopError::MessagesNotArray => "messages_not_array",
+            IterationLoopError::MissingAssistantMessage => "missing_assistant_message",
+            IterationLoopError::MalformedAssistantMessage => "malformed_assistant_message",
+            IterationLoopError::Chat(_) => "chat",
+            IterationLoopError::Tools(_) => "tools",
+        };
+        tracing::error!(name: "assistant_tool_calls_invalid", kind);
         return Err(err);
     }
 
@@ -349,12 +349,28 @@ async fn run_one_iteration<H: ClawHttp, Timer: ClawTimer>(
     )
     .await
     {
-        ToolRoundResult::Completed { runs } => Ok(IterationOutcome::Completed(CompletedOutcome {
-            iteration_id,
-            kind: CompletedKind::Tools(ToolsOutcome { appended, runs }),
-        })),
-        ToolRoundResult::Preempted(outcome) => Ok(IterationOutcome::Preempted(outcome)),
-        ToolRoundResult::Failed(err) => Err(err),
+        ToolRoundResult::Completed { runs } => {
+            tracing::info!(name: "tool_round_completed", count = runs.len() as u64);
+            Ok(IterationOutcome::Completed(CompletedOutcome {
+                iteration_id,
+                kind: CompletedKind::Tools(ToolsOutcome { appended, runs }),
+            }))
+        }
+        ToolRoundResult::Preempted(outcome) => {
+            tracing::warn!(name: "preempted", checkpoint = "before_tool");
+            Ok(IterationOutcome::Preempted(outcome))
+        }
+        ToolRoundResult::Failed(err) => {
+            let kind = match &err {
+                IterationLoopError::MessagesNotArray => "messages_not_array",
+                IterationLoopError::MissingAssistantMessage => "missing_assistant_message",
+                IterationLoopError::MalformedAssistantMessage => "malformed_assistant_message",
+                IterationLoopError::Chat(_) => "chat",
+                IterationLoopError::Tools(_) => "tools",
+            };
+            tracing::error!(name: "tool_round_failed", kind);
+            Err(err)
+        }
     }
 }
 
@@ -385,8 +401,6 @@ fn check_preempt_at_checkpoint(
     if !take_interrupt(interruption) {
         return None;
     }
-
-    tracing::info!(iteration = %iteration_id, checkpoint = ?checkpoint, "iteration preempted");
 
     Some(PreemptedOutcome {
         iteration_id,
@@ -432,28 +446,29 @@ async fn run_tool_calls(
     let mut runs: Vec<ToolRun> = Vec::with_capacity(response.tool_calls.len());
 
     for tc in &response.tool_calls {
+        let span = tracing::info_span!("toolcall", tool = %tc.display_name());
         if let Some(outcome) = check_preempt_at_checkpoint(
             interruption,
             iteration_id,
             IterationCheckpoint::BeforeTool,
             appended.clone(),
         ) {
+            span.in_scope(|| {
+                tracing::warn!(name: "preempted", checkpoint = "before_tool");
+            });
             return ToolRoundResult::Preempted(outcome);
         }
-
-        // One span per tool call, covering gating + invoke + result. It lives
-        // here (not in the runner / `ToolSet::invoke`) so a call refused by
-        // soft-hide or permission gating — which never reaches `invoke` — is still
-        // represented, and the "tool done" event below carries this span's `span=`.
-        let _span =
-            tracing::info_span!("toolcall", tool = tc.display_name(), call_id = %tc.id).entered();
-        // Tool arguments are arbitrary JSON (spaces/commas) -> message slot.
-        tracing::debug!("{}", TruncatedText::new(&tc.arguments_json));
+        span.in_scope(|| {
+            tracing::info!(
+                name: "arguments",
+                argument_bytes = tc.arguments_json.len() as u64,
+            );
+        });
 
         // The runner owns the decision (soft-hide -> permission -> execute); the
-        // loop owns preemption, spans, message assembly. A matched tool message is
-        // emitted for every call (even refused ones), so the patch stays
-        // well-formed (no dangling tool_call ids).
+        // loop owns preemption and message assembly. A matched tool message is
+        // emitted for every call (even refused ones), so the patch stays well-formed
+        // (no dangling tool_call ids).
         let call = match ToolInvocation::try_from(RawToolInvocation {
             id: Some(&tc.id),
             name: &tc.name,
@@ -461,16 +476,16 @@ async fn run_tool_calls(
         }) {
             Ok(call) => call,
             Err(error) => {
+                span.in_scope(|| {
+                    tracing::warn!(name: "parse_failed", kind = "invalid_invocation");
+                });
                 let content = error.to_string();
-                tracing::info!(
-                    ok = false,
-                    blocked = false,
-                    "{}",
-                    TruncatedText::new(&content)
-                );
                 if let Err(error) = push_tool_message(appended, &tc.id, content, false) {
                     return ToolRoundResult::Failed(error);
                 }
+                span.in_scope(|| {
+                    tracing::info!(name: "result", ok = false, blocked = false);
+                });
                 runs.push(ToolRun {
                     name: tc.display_name().to_string(),
                     ok: false,
@@ -479,7 +494,7 @@ async fn run_tool_calls(
                 continue;
             }
         };
-        let outcome = runner.run(&call).await;
+        let outcome = runner.run(&call).instrument(span.clone()).await;
         let (content, ok, blocked, approval) = match outcome {
             ToolRunOutcome::Ran { content, ok } => (content, ok, false, None),
             ToolRunOutcome::Blocked { content } => (content, false, true, None),
@@ -487,8 +502,13 @@ async fn run_tool_calls(
                 (content, false, false, Some(approval))
             }
         };
-        // Tool output is free-form text -> message slot; keep ok/blocked as fields.
-        tracing::info!(ok, blocked, "{}", TruncatedText::new(&content));
+        span.in_scope(|| {
+            if blocked || (!ok && approval.is_none()) {
+                tracing::warn!(name: "result", ok, blocked);
+            } else {
+                tracing::info!(name: "result", ok, blocked);
+            }
+        });
 
         if let Err(error) = push_tool_message(appended, &tc.id, content, ok) {
             return ToolRoundResult::Failed(error);
@@ -526,23 +546,6 @@ fn push_tool_message(
     };
     runtime_arr.push(tool_message);
     Ok(())
-}
-
-fn log_tool_call_names(iteration_id: IterationId, response: &LlmResponse) {
-    if response.tool_calls.is_empty() {
-        return;
-    }
-    let names: Vec<&str> = response
-        .tool_calls
-        .iter()
-        .map(|tc| tc.display_name())
-        .collect();
-    tracing::debug!(
-        iteration = %iteration_id,
-        count = response.tool_calls.len(),
-        names = %names.join(","),
-        "llm tool calls"
-    );
 }
 
 #[cfg(test)]
@@ -830,40 +833,6 @@ mod tests {
         // The tool message is present (id matched, no dangling) and is an error.
         assert_eq!(appended.0[1]["tool_call_id"], "t1");
         assert_eq!(appended.0[1]["is_error"], true);
-    }
-
-    #[test]
-    fn log_tool_call_names_handles_empty_and_null_names() {
-        log_tool_call_names(
-            IterationId(1),
-            &LlmResponse {
-                text: None,
-                reasoning_content: None,
-                raw_message_json: None,
-                tool_calls: vec![],
-            },
-        );
-
-        log_tool_call_names(
-            IterationId(2),
-            &LlmResponse {
-                text: None,
-                reasoning_content: None,
-                raw_message_json: None,
-                tool_calls: vec![
-                    ToolCall {
-                        id: "t1".into(),
-                        name: String::new(),
-                        arguments_json: "{}".into(),
-                    },
-                    ToolCall {
-                        id: "t2".into(),
-                        name: "files".into(),
-                        arguments_json: "{}".into(),
-                    },
-                ],
-            },
-        );
     }
 
     #[test]

@@ -182,52 +182,55 @@ fn join_storage_path(parent: &str, child: &str) -> String {
 /// Constructed by [`Orchestrator::new`](crate::Orchestrator::new); each
 /// per-session instance uses it for root agents and spawned subagents.
 pub struct FsAgentFactory<
-    F: ClawFs + Clone + Default + 'static,
-    H: ClawHttp + Default + 'static,
+    Filesystem: ClawFs + Clone + Default + 'static,
+    Http: ClawHttp + Default + 'static,
     Timer: ClawTimer + Default + 'static,
 > {
     /// Template for the per-agent LLM client. Each agent gets its own `ClawApi`
-    /// minted from this config plus a freshly constructed `H::default()`
+    /// minted from this config plus a freshly constructed `Http::default()`
     /// transport, so no transport instance is shared between agents.
     llm_config: ClawApiConfig,
     /// Central tool registry used to seed each agent tool set.
     tools: Arc<ToolRegistry>,
-    /// Marks the HTTP transport type minted per agent. `fn() -> H` so the marker
-    /// is independent of owning an `H` value (the factory only *produces* `H`).
-    _http: PhantomData<fn() -> H>,
+    /// Marks the HTTP transport type minted per agent. `fn() -> Http` so the
+    /// marker is independent of owning an `Http` value (the factory only
+    /// produces `Http`).
+    _http: PhantomData<fn() -> Http>,
     /// Timer type minted per agent for async retry backoff.
     _timer: PhantomData<fn() -> Timer>,
     /// Directory for transcript files; each agent keys its own files by id.
     transcript_dir: String,
     /// Storage backend cloned into each agent's [`TranscriptStore`] (and its
-    /// long-term store). `F` is a concrete, statically dispatched [`ClawFs`]; it
-    /// must be `Clone` because every agent gets its own handle (use
-    /// `Arc<ConcreteFs>` for a shared backend — `Arc<T>` is itself `ClawFs`).
-    storage: F,
+    /// long-term store). `Filesystem` is a concrete, statically dispatched
+    /// [`ClawFs`]; it must be `Clone` because every agent gets its own handle
+    /// (use `Arc<ConcreteFs>` for a shared backend -- `Arc<T>` is itself
+    /// `ClawFs`).
+    storage: Filesystem,
     /// Long-term-memory collaborators, shared across every agent this factory
     /// builds. Required: every agent gets a private store plus a clone of the
     /// shared global store, fronted by one [`LongTermMemoryContextAdapter`].
-    long_term: LongTermDeps<F>,
+    long_term: LongTermDeps<Filesystem>,
     /// Global editable profile documents, fronted by one [`ProfileContextAdapter`]
     /// per agent so file edits are observed on the next context build.
-    profile: ProfileStore<F>,
+    profile: ProfileStore<Filesystem>,
     /// Shared skill catalog scanned from the configured roots. Cloned (an `Arc`
     /// bump) into every agent's [`SkillSet`] so all agents share one catalog and a
     /// reload is observed everywhere.
-    skills: Arc<FsSkillRegistry<F>>,
+    skills: Arc<FsSkillRegistry<Filesystem>>,
 }
 
 impl<
-        F: ClawFs + Clone + Default + 'static,
-        H: ClawHttp + Default + 'static,
+        Filesystem: ClawFs + Clone + Default + 'static,
+        Http: ClawHttp + Default + 'static,
         Timer: ClawTimer + Default + 'static,
-    > FsAgentFactory<F, H, Timer>
+    > FsAgentFactory<Filesystem, Http, Timer>
 {
     /// Build a factory over an LLM `llm_config` and one persistence root.
     ///
     /// The factory owns the memory layout below `persistence_dir`: transcripts,
     /// editable profile documents, and long-term memory. It constructs the
-    /// storage backend with `F::default()` and clones that handle per agent.
+    /// storage backend with `Filesystem::default()` and clones that handle per
+    /// agent.
     ///
     /// # Errors
     ///
@@ -240,20 +243,35 @@ impl<
         persistence_dir: &str,
         skill_roots: &[String],
     ) -> Result<Self, FsAgentFactoryError> {
+        let span = tracing::info_span!("agent.factory");
+        let _enter = span.enter();
         if persistence_dir.trim().is_empty() {
+            tracing::error!(name: "missing_persistence_dir", reason = "empty");
             return Err(FsAgentFactoryError::MissingPersistenceDir);
         }
         let layout = FsAgentFactoryLayout::new(persistence_dir);
-        let storage = F::default();
+        let storage = Filesystem::default();
 
-        let extraction_llm = ClawApiAsync::init(llm_config.clone(), H::default(), Timer::default())
-            .map_err(|error| FsAgentFactoryError::ExtractionLlm(error.to_string()))?;
-        let long_term = LongTermDeps::from_root(
+        let extraction_llm =
+            match ClawApiAsync::init(llm_config.clone(), Http::default(), Timer::default()) {
+                Ok(llm) => llm,
+                Err(error) => {
+                    tracing::error!(name: "extraction_llm_init_failed", kind = "init");
+                    return Err(FsAgentFactoryError::ExtractionLlm(error.to_string()));
+                }
+            };
+        let long_term = match LongTermDeps::from_root(
             &layout.long_term_dir,
             storage.clone(),
             RuleBasedTierClassifier::shared(),
             LlmExtractor::shared(extraction_llm),
-        )?;
+        ) {
+            Ok(deps) => deps,
+            Err(error) => {
+                tracing::error!(name: "long_term_memory_init_failed", kind = "init");
+                return Err(error.into());
+            }
+        };
 
         let profile = ProfileStore::new(ProfileConfig::new(&layout.profile_dir), storage.clone());
         let skills = build_skill_registry(&storage, skill_roots);
@@ -274,27 +292,25 @@ impl<
 
 /// Build the shared skill catalog from the priority-ordered `skill_roots`.
 ///
-/// A missing root is logged and skipped so the agent still starts; a real scan
+/// A missing root is skipped so the agent still starts; a real scan
 /// failure (e.g. a malformed `SKILL.md`) disables skills entirely by falling back
 /// to an empty registry rather than aborting agent construction.
 fn build_skill_registry<F: ClawFs + Clone + 'static>(
     storage: &F,
     skill_roots: &[String],
 ) -> Arc<FsSkillRegistry<F>> {
+    let span = tracing::info_span!("skill.catalog");
+    let _enter = span.enter();
     let mut registry = FsSkillRegistry::new(storage.clone());
     for root in skill_roots {
         if !storage.exists(root) {
-            tracing::error!(root = %root, "skill root directory is missing; skipping");
+            tracing::warn!(name: "root_missing", "");
             continue;
         }
         match registry.set_root(root.as_str()) {
             Ok(next) => registry = next,
-            Err(error) => {
-                tracing::error!(
-                    root = %root,
-                    error = %error,
-                    "failed to scan skill root; disabling filesystem skills"
-                );
+            Err(_) => {
+                tracing::warn!(name: "scan_failed", kind = "set_root");
                 return Arc::new(FsSkillRegistry::new(storage.clone()));
             }
         }
@@ -303,10 +319,10 @@ fn build_skill_registry<F: ClawFs + Clone + 'static>(
 }
 
 impl<
-        F: ClawFs + Clone + Default + 'static,
-        H: ClawHttp + Default + 'static,
+        Filesystem: ClawFs + Clone + Default + 'static,
+        Http: ClawHttp + Default + 'static,
         Timer: ClawTimer + Default + 'static,
-    > FsAgentFactory<F, H, Timer>
+    > FsAgentFactory<Filesystem, Http, Timer>
 {
     /// Build an agent of `kind` with id `id` already tasked with `goal`, handing
     /// it `host` as its back-channel to the agent graph. Used for both spawned
@@ -330,17 +346,39 @@ impl<
         host: Arc<dyn GraphHost>,
         inherited_context: Arc<[Block<'static>]>,
     ) -> Result<Box<dyn Agent>, String> {
+        let span = tracing::info_span!("agent.create");
+        let _enter = span.enter();
         // The config is pure data. Registry tools are projected here, then
         // manifest tools are added as local tools before the agent sees them.
-        let mut config = self
-            .resolve_config(kind)
-            .map_err(|error| format!("resolving config for kind '{kind}': {error}"))?;
+        let mut config = match self.resolve_config(kind) {
+            Ok(config) => config,
+            Err(error) => {
+                match &error {
+                    AgentConfigError::UnknownKind(_) => {
+                        tracing::error!(name: "unknown_kind", kind = %kind.as_str());
+                    }
+                    AgentConfigError::UnknownTool(tool) => {
+                        tracing::error!(
+                            name: "unknown_tool",
+                            kind = %kind.as_str(),
+                            tool = %tool,
+                        );
+                    }
+                }
+                return Err(format!("resolving config for kind '{kind}': {error}"));
+            }
+        };
         let is_root = placement.is_root();
         let mut tools = self.tools.tool_set();
         for tool in config.tools.drain(..) {
-            tools
-                .add_tool(tool)
-                .map_err(|error| format!("assembling tools for {kind} agent {id}: {error}"))?;
+            if let Err(error) = tools.add_tool(tool) {
+                tracing::error!(
+                    name: "unknown_tool",
+                    kind = %kind.as_str(),
+                    tool = "registry",
+                );
+                return Err(format!("assembling tools for {kind} agent {id}: {error}"));
+            }
         }
 
         // Roots and subagents live in separate subtrees keyed by session id vs
@@ -349,11 +387,21 @@ impl<
         let (subdir, conversation_id) = placement.location();
         let transcript_dir = join_storage_path(&self.transcript_dir, subdir);
         let transcript_config = TranscriptConfig::new(&transcript_dir);
-        let store = TranscriptStore::new(conversation_id, transcript_config, self.storage.clone())
-            .map_err(|error| format!("opening transcript for {kind} agent {id}: {error}"))?;
+        let store =
+            match TranscriptStore::new(conversation_id, transcript_config, self.storage.clone()) {
+                Ok(store) => store,
+                Err(error) => {
+                    tracing::error!(
+                        name: "transcript_open_failed",
+                        agent = %id,
+                        kind = %kind.as_str(),
+                    );
+                    return Err(format!("opening transcript for {kind} agent {id}: {error}"));
+                }
+            };
         // The LLM client (and its transport) is built inside the agent from this
         // shared config plus the factory's transport type; nothing is minted here.
-        let mut agent = GenericAgent::<H, Timer>::new(
+        let mut agent = match GenericAgent::<Http, Timer>::new(
             id,
             self.llm_config.clone(),
             store,
@@ -362,8 +410,17 @@ impl<
             host,
             is_root,
             inherited_context,
-        )
-        .map_err(|error| format!("building {kind} agent {id}: {error}"))?;
+        ) {
+            Ok(agent) => agent,
+            Err(error) => {
+                tracing::error!(
+                    name: "agent_build_failed",
+                    agent = %id,
+                    kind = %kind.as_str(),
+                );
+                return Err(format!("building {kind} agent {id}: {error}"));
+            }
+        };
 
         // Attach editable global profile context to every agent. Only a root agent
         // gets the mutation tools; subagents read profile through context but do
@@ -374,33 +431,61 @@ impl<
             ProfileTools::Disabled
         };
         let profile_adapter = ProfileContextAdapter::new(self.profile.clone(), profile_tools);
-        agent
-            .register_context_adapter(Box::new(profile_adapter))
-            .map_err(|error| format!("attaching profile context to {id}: {error}"))?;
+        if let Err(error) = agent.register_context_adapter(Box::new(profile_adapter)) {
+            tracing::error!(
+                name: "context_adapter_attach_failed",
+                agent = %id,
+                adapter = "profile",
+                kind = %kind.as_str(),
+            );
+            return Err(format!("attaching profile context to {id}: {error}"));
+        }
 
         // Attach long-term memory (always): a per-agent-kind store derived from
         // the explicit long-term root plus a clone of the shared global store.
         let long_term = &self.long_term;
         let agent_dir = long_term.agent_dir_for(kind);
         let adapter = LongTermMemoryContextAdapter::new(
-            agent_store(&agent_dir, self.storage.clone())
-                .map_err(|error| format!("loading long-term memory for {id}: {error}"))?,
+            match agent_store(&agent_dir, self.storage.clone()) {
+                Ok(store) => store,
+                Err(error) => {
+                    tracing::error!(
+                        name: "context_adapter_attach_failed",
+                        agent = %id,
+                        adapter = "long_term",
+                        kind = %kind.as_str(),
+                    );
+                    return Err(format!("loading long-term memory for {id}: {error}"));
+                }
+            },
             long_term.global.clone(),
             Arc::clone(&long_term.classifier),
             Arc::clone(&long_term.extractor),
         );
-        agent
-            .register_context_adapter(Box::new(adapter))
-            .map_err(|error| format!("attaching long-term memory to {id}: {error}"))?;
+        if let Err(error) = agent.register_context_adapter(Box::new(adapter)) {
+            tracing::error!(
+                name: "context_adapter_attach_failed",
+                agent = %id,
+                adapter = "long_term",
+                kind = %kind.as_str(),
+            );
+            return Err(format!("attaching long-term memory to {id}: {error}"));
+        }
 
         // The goal is the agent's first task: seed it as a user message so the
         // agent has something to work on as soon as it is ticked.
         if !goal.trim().is_empty() {
-            agent
-                .send_command(AgentCommand::AppendMessage(goal))
-                .map_err(|error| format!("seeding goal for {id}: {error}"))?;
+            if let Err(error) = agent.send_command(AgentCommand::AppendMessage(goal)) {
+                tracing::error!(
+                    name: "goal_seed_failed",
+                    agent = %id,
+                    kind = %kind.as_str(),
+                );
+                return Err(format!("seeding goal for {id}: {error}"));
+            }
         }
 
+        tracing::info!(name: "created", agent = %id, kind = %kind.as_str());
         Ok(Box::new(agent))
     }
 
@@ -427,10 +512,9 @@ impl<
     /// scanned catalog rather than a manifest-filtered subset.
     fn resolve_manifest_skills(&self, manifest: &'static AgentManifest) -> SkillSet {
         if !manifest.skills.is_empty() {
-            tracing::debug!(
-                kind = %manifest.kind,
-                count = manifest.skills.len(),
-                "manifest skill ids are catalog-only"
+            tracing::info!(
+                name: "manifest_ids_catalog_only",
+                count = manifest.skills.len() as u64,
             );
         }
         self.skills.skill_set()
@@ -468,8 +552,8 @@ mod tests {
         json!({ "choices": [{ "message": { "role": "assistant", "content": text } }] }).to_string()
     }
 
-    /// The factory mints each agent's transport internally via `H::default()`, so
-    /// the script can't be injected as an instance — it is installed into the
+    /// The factory mints each agent's transport internally from the HTTP backend,
+    /// so the script can't be injected as an instance; it is installed into the
     /// process-global `SharedScriptHttp` script that every minted client shares.
     /// Returns the serialization guard alongside the factory; the caller holds it
     /// for the whole test so parallel tests never clobber one another's script.
