@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,17 +14,19 @@ use claw_interface::{
     HttpRequestFailure, HttpResponse, HttpResponseFuture, HttpStatusCode, ImmediateTimer, MemFs,
     SleepOutcome, StdThread, TimerFuture, TokioExecutor,
 };
-use claw_tool::{SyncToolHandler, Tool, ToolInvocation, ToolOutput, ToolResult, ToolSpec};
+use claw_tool::{
+    SyncToolHandler, Tool, ToolGroup, ToolInvocation, ToolOutput, ToolResult, ToolSpec,
+};
 use futures_lite::future::block_on;
 use support::{
     assistant_text, csv_dicts, drain_until_turn_ended, llm_config, mem_root, persistence,
 };
 
-type PermanentHttpSystem = AgentSystem<MemFs, PermanentHttp, CountingTimer>;
-type TransientThenSuccessSystem = AgentSystem<MemFs, TransientThenSuccessHttp, CountingTimer>;
-type TransientExhaustSystem = AgentSystem<MemFs, TransientOnlyHttp, CountingTimer>;
-type FsReadFailSystem = AgentSystem<AlwaysFailFs, PermanentHttp, ImmediateTimer>;
-type FsWriteFailSystem = AgentSystem<WriteFailFs, PermanentHttp, ImmediateTimer>;
+type PermanentHttpSystem = AgentSystem<MemFs, Sse<PermanentHttp>, CountingTimer>;
+type TransientThenSuccessSystem = AgentSystem<MemFs, Sse<TransientThenSuccessHttp>, CountingTimer>;
+type TransientExhaustSystem = AgentSystem<MemFs, Sse<TransientOnlyHttp>, CountingTimer>;
+type FsReadFailSystem = AgentSystem<AlwaysFailFs, Sse<PermanentHttp>, ImmediateTimer>;
+type FsWriteFailSystem = AgentSystem<WriteFailFs, Sse<PermanentHttp>, ImmediateTimer>;
 
 static BACKEND_LOCK: Mutex<()> = Mutex::new(());
 static HTTP_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -266,13 +271,17 @@ fn fs_checkpoint_write_failure() -> Option<String> {
     let system = build_fs_write_fail_system().unwrap();
     system
         .tool_registry()
-        .register(Tool::from_sync(CheckpointTool))
+        .register_group(ToolGroup::new(
+            "checkpoint",
+            true,
+            [Tool::from_sync(CheckpointTool)],
+        ))
         .err()
         .map(|error| error.to_string())
 }
 
 fn http_permanent_failure() -> Option<String> {
-    MemFs::default();
+    MemFs::new();
     let system = PermanentHttpSystem::new::<StdThread, TokioExecutor>(
         llm_config(),
         persistence(&mem_root("http-permanent")),
@@ -282,7 +291,7 @@ fn http_permanent_failure() -> Option<String> {
 }
 
 fn http_transient_then_success(case: &str) -> Option<String> {
-    MemFs::default();
+    MemFs::new();
     let system = TransientThenSuccessSystem::new::<StdThread, TokioExecutor>(
         llm_config(),
         persistence(&mem_root("http-transient-success")),
@@ -298,7 +307,7 @@ fn http_transient_then_success(case: &str) -> Option<String> {
 }
 
 fn http_transient_exhausts_retries() -> Option<String> {
-    MemFs::default();
+    MemFs::new();
     let system = TransientExhaustSystem::new::<StdThread, TokioExecutor>(
         llm_config(),
         persistence(&mem_root("transient-exhaust")),
@@ -316,7 +325,7 @@ fn build_fs_write_fail_system() -> Result<FsWriteFailSystem, AgentError> {
 }
 
 fn drive_one_turn<Filesystem, Http, Timer>(
-    system: &AgentSystem<Filesystem, Http, Timer>,
+    system: &AgentSystem<Filesystem, Sse<Http>, Timer>,
     input: &str,
 ) -> Vec<SessionEvent>
 where

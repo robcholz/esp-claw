@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -14,7 +17,7 @@ use support::{
     assistant_text, csv_dicts, drain_until_turn_ended, llm_config, mem_root, persistence,
 };
 
-type BuiltinToolSystem = AgentSystem<MemFs, BuiltinToolHttp, ImmediateTimer>;
+type BuiltinToolSystem = AgentSystem<MemFs, Sse<BuiltinToolHttp>, ImmediateTimer>;
 
 static BUILTIN_TOOL_LOCK: Mutex<()> = Mutex::new(());
 static BUILTIN_REPLIES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -36,7 +39,7 @@ fn builtin_tools_csv_matrix_feeds_profile_memory_and_subagent_results_back_to_ll
         ]);
 
         let root = mem_root("builtin-tool-matrix");
-        MemFs::default();
+        MemFs::new();
         let system =
             BuiltinToolSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(&root))
                 .unwrap();
@@ -53,10 +56,7 @@ fn builtin_tools_csv_matrix_feeds_profile_memory_and_subagent_results_back_to_ll
             "case {case}"
         );
         assert_eq!(
-            tools_events(&events)
-                .first()
-                .map(Vec::len)
-                .unwrap_or_default(),
+            tools_events(&events).len(),
             parse_usize(&row, "expected_tool_count"),
             "case {case}"
         );
@@ -187,12 +187,16 @@ fn tool_calls_for_sequence(sequence: &str) -> Vec<ToolCallSpec> {
             call("memory_list", json!({ "limit": 5 })),
         ],
         "builtin_subagent_validation" => vec![
-            call("list_spawnable_agents", json!({})),
-            call("list_subagents", json!({})),
-            call("watch_subagent", json!({ "agent": "agent-999" })),
-            call("delete_subagent", json!({ "agent": "agent-999" })),
+            call("subagent_list_spawnable", json!({})),
+            call("subagent_list", json!({})),
+            call("subagent_watch", json!({ "agent": "agent-999" })),
+            call("subagent_delete", json!({ "agent": "agent-999" })),
             call(
-                "spawn_subagent",
+                "subagent_followup",
+                json!({ "agent": "agent-999", "message": "retask" }),
+            ),
+            call(
+                "subagent_spawn",
                 json!({
                     "kind": "ghost",
                     "name": "bad",
@@ -326,11 +330,11 @@ fn iteration_ids(events: &[SessionEvent]) -> Vec<IterationId> {
         .collect()
 }
 
-fn tools_events(events: &[SessionEvent]) -> Vec<Vec<String>> {
+fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Tools { names } => Some(names.clone()),
+            SessionEvent::ToolCall { name } => Some(name.clone()),
             _ => None,
         })
         .collect()

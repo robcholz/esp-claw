@@ -1,17 +1,22 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use claw_agent::{AgentSystem, IterationId, SessionEvent, TurnCause, TurnId};
+#[cfg(feature = "cache_profile")]
+use claw_api::ApiUsage;
 use claw_interface::{
     Cancel, ClawHttp, HttpJsonRequest, HttpResponse, HttpResponseFuture, HttpStatusCode,
     ImmediateTimer, MemFs, StdThread, TokioExecutor,
 };
 use claw_tool::{
-    SyncToolHandler, Tool, ToolError, ToolInvocation, ToolInvokeError, ToolOutput, ToolResult,
-    ToolSpec,
+    SyncToolHandler, Tool, ToolError, ToolGroup, ToolInvocation, ToolInvokeError, ToolOutput,
+    ToolResult, ToolSpec,
 };
 use futures_lite::future::block_on;
 use serde_json::{json, Value};
@@ -19,7 +24,7 @@ use support::{
     assistant_text, csv_dicts, drain_until_turn_ended, llm_config, mem_root, persistence,
 };
 
-type MatrixAgentSystem = AgentSystem<MemFs, AgentLoopHttp, ImmediateTimer>;
+type MatrixAgentSystem = AgentSystem<MemFs, Sse<AgentLoopHttp>, ImmediateTimer>;
 
 static AGENT_LOOP_LOCK: Mutex<()> = Mutex::new(());
 static AGENT_REPLIES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -62,7 +67,7 @@ fn agent_loop_csv_tool_matrix_runs_tools_and_feeds_results_to_next_iteration() {
         );
         assert_eq!(
             tools_events(&events),
-            vec![vec!["matrix_echo".to_string()]],
+            vec!["matrix_echo".to_string()],
             "case {case}"
         );
         assert!(
@@ -135,6 +140,39 @@ fn agent_loop_csv_llm_response_matrix_reports_errors_and_bounds_reasoning() {
             case,
         );
     }
+}
+
+#[cfg(feature = "cache_profile")]
+#[test]
+fn agent_loop_emits_provider_usage_for_cli_consumers() {
+    let _lock = AGENT_LOOP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    install_agent_replies(vec![json!({
+        "choices": [{ "message": { "role": "assistant", "content": "done" } }],
+        "usage": {
+            "prompt_tokens": 21,
+            "completion_tokens": 4,
+            "prompt_tokens_details": { "cached_tokens": 13 }
+        }
+    })
+    .to_string()]);
+
+    let root = mem_root("agent-loop-usage");
+    let system = build_matrix_system(&root);
+    let session = system.new_session();
+    let (control, mut events) = system.open_session(session).unwrap();
+    block_on(control.submit("report usage".to_string())).unwrap();
+    let events = drain_until_turn_ended(&mut events);
+
+    assert!(events.contains(&SessionEvent::Usage {
+        usage: ApiUsage {
+            input_tokens: Some(21),
+            output_tokens: Some(4),
+            cache_read_tokens: Some(13),
+            cache_write_tokens: None,
+        },
+    }));
 }
 
 #[derive(Default)]
@@ -216,7 +254,11 @@ fn apply_registry_ops(system: &MatrixAgentSystem, operations: &str, behavior: Ma
         match operation {
             "register" => system
                 .tool_registry()
-                .register(Tool::from_sync(MatrixTool { behavior }))
+                .register_group(ToolGroup::new(
+                    "matrix",
+                    true,
+                    [Tool::from_sync(MatrixTool { behavior })],
+                ))
                 .unwrap(),
             "start" => system.start_all().unwrap(),
             "stop" => system.stop_all().unwrap(),
@@ -471,11 +513,11 @@ fn reasoning_fragments(events: &[SessionEvent]) -> Vec<String> {
         .collect()
 }
 
-fn tools_events(events: &[SessionEvent]) -> Vec<Vec<String>> {
+fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Tools { names } => Some(names.clone()),
+            SessionEvent::ToolCall { name } => Some(name.clone()),
             _ => None,
         })
         .collect()

@@ -1,3 +1,4 @@
+use claw_interface::http::StreamingHttp;
 use claw_interface::{ClawFs, ClawHttp, ClawTimer};
 
 use crate::agent::{
@@ -14,7 +15,7 @@ use super::super::OrchestratorInstance;
 impl<Filesystem, Http, Timer> OrchestratorInstance<Filesystem, Http, Timer>
 where
     Filesystem: ClawFs + 'static,
-    Http: ClawHttp + Default + 'static,
+    Http: ClawHttp + StreamingHttp + Default + 'static,
     Timer: ClawTimer + Default + 'static,
 {
     /// Deliver a user message to this session's root.
@@ -127,6 +128,29 @@ where
         };
         agent.send_command(AgentCommand::AppendMessage(text.into()))?;
         self.enqueue(id);
+        Ok(())
+    }
+
+    /// Cancel the target's active task (if any) and start a fresh one.
+    ///
+    /// `Cancel` and `AppendMessage` are batched on the agent inbox so a lone
+    /// cancel never surfaces as [`TickOutcome::Cancelled`] to the lifecycle
+    /// router (which would delete a subagent subtree).
+    pub(in crate::orchestrator::instance) fn deliver_followup(
+        &mut self,
+        id: AgentId,
+        message: impl Into<String>,
+    ) -> Result<(), AgentMessageDeliveryError> {
+        let message = message.into();
+        let Some(agent) = self.state.get_mut().registry.get_mut(id) else {
+            return Err(AgentMessageDeliveryError::UnknownAgent(id));
+        };
+        let _ = agent.send_command(AgentCommand::Cancel {
+            reason: CancelReason::UserRequested,
+        });
+        agent.send_command(AgentCommand::AppendMessage(message))?;
+        self.enqueue(id);
+        tracing::info!(name: "followup_delivered", target_agent = %id);
         Ok(())
     }
 

@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use core::future::Future;
 use core::pin::Pin;
@@ -17,7 +20,7 @@ use support::{
     assistant_text, csv_dicts, drain_until_turn_ended, llm_config, mem_root, persistence,
 };
 
-type SubagentSystem = AgentSystem<MemFs, SubagentHttp, ImmediateTimer>;
+type SubagentSystem = AgentSystem<MemFs, Sse<SubagentHttp>, ImmediateTimer>;
 
 static SUBAGENT_LOCK: Mutex<()> = Mutex::new(());
 static SUBAGENT_STATE: Mutex<Option<SubagentCaseState>> = Mutex::new(None);
@@ -50,7 +53,7 @@ fn subagent_lifecycle_csv_matrix_drives_background_results_and_graph_updates() {
         );
         assert_eq!(
             tools_events(&first_turn),
-            vec![vec!["spawn_subagent".to_string()]],
+            vec!["subagent_spawn".to_string()],
             "case {}",
             fixture.case
         );
@@ -98,12 +101,10 @@ fn subagent_lifecycle_csv_matrix_drives_background_results_and_graph_updates() {
         assert_eq!(
             tools_events(&supervision_turn),
             vec![
-                vec![
-                    "list_subagents".to_string(),
-                    "watch_subagent".to_string(),
-                    "delete_subagent".to_string(),
-                ],
-                vec!["list_subagents".to_string()],
+                "subagent_list".to_string(),
+                "subagent_watch".to_string(),
+                "subagent_delete".to_string(),
+                "subagent_list".to_string(),
             ],
             "case {}",
             fixture.case
@@ -267,7 +268,7 @@ fn root_response(state: &mut SubagentCaseState, body: &str) -> String {
     match request_index {
         0 => assistant_tool_calls(vec![tool_call(
             "call_spawn",
-            "spawn_subagent",
+            "subagent_spawn",
             json!({
                 "kind": "worker",
                 "name": "helper",
@@ -283,22 +284,22 @@ fn root_response(state: &mut SubagentCaseState, body: &str) -> String {
         3 => {
             let child_id = state.child_id.as_deref().expect("spawn response recorded");
             assistant_tool_calls(vec![
-                tool_call("call_list_before_delete", "list_subagents", json!({})),
+                tool_call("call_list_before_delete", "subagent_list", json!({})),
                 tool_call(
                     "call_watch_before_delete",
-                    "watch_subagent",
+                    "subagent_watch",
                     json!({ "agent": child_id }),
                 ),
                 tool_call(
-                    "call_delete_subagent",
-                    "delete_subagent",
+                    "call_subagent_delete",
+                    "subagent_delete",
                     json!({ "agent": child_id }),
                 ),
             ])
         }
         4 => assistant_tool_calls(vec![tool_call(
             "call_list_after_delete",
-            "list_subagents",
+            "subagent_list",
             json!({}),
         )]),
         5 => assistant_text(&state.fixture.supervision_output),
@@ -482,11 +483,11 @@ fn iteration_ids(events: &[SessionEvent]) -> Vec<IterationId> {
         .collect()
 }
 
-fn tools_events(events: &[SessionEvent]) -> Vec<Vec<String>> {
+fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Tools { names } => Some(names.clone()),
+            SessionEvent::ToolCall { name } => Some(name.clone()),
             _ => None,
         })
         .collect()

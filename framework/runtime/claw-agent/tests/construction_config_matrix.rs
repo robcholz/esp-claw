@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::BTreeMap;
 
@@ -13,8 +16,8 @@ use serde_json::Value;
 use support::{assistant_text, csv_dicts, drain_until_turn_ended, mem_root};
 use tempdir::TempDir;
 
-type MemConstructionSystem = AgentSystem<MemFs, ConstructionHttp, ImmediateTimer>;
-type DiskConstructionSystem = AgentSystem<DiskFs, ConstructionHttp, ImmediateTimer>;
+type MemConstructionSystem = AgentSystem<MemFs, Sse<ConstructionHttp>, ImmediateTimer>;
+type DiskConstructionSystem = AgentSystem<DiskFs, Sse<ConstructionHttp>, ImmediateTimer>;
 
 #[test]
 fn construction_csv_config_matrix_validates_llm_config_and_skill_roots() {
@@ -30,7 +33,7 @@ fn construction_csv_config_matrix_validates_llm_config_and_skill_roots() {
 
         match field(&row, "fs") {
             "mem" => {
-                MemFs::default();
+                MemFs::new();
                 let root = mem_root("construction-config");
                 let persistence = mem_persistence(&root, field(&row, "skill_roots_mode"));
                 assert_construction_case::<MemConstructionSystem>(

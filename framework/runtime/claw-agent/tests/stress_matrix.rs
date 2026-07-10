@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,9 +23,9 @@ use support::{
 };
 use tempdir::TempDir;
 
-type MemStressSystem = AgentSystem<MemFs, StressScriptHttp, ImmediateTimer>;
-type DiskStressSystem = AgentSystem<DiskFs, StressScriptHttp, ImmediateTimer>;
-type YieldingAgentSystem = AgentSystem<MemFs, YieldingCountingHttp, ImmediateTimer>;
+type MemStressSystem = AgentSystem<MemFs, Sse<StressScriptHttp>, ImmediateTimer>;
+type DiskStressSystem = AgentSystem<DiskFs, Sse<StressScriptHttp>, ImmediateTimer>;
+type YieldingAgentSystem = AgentSystem<MemFs, Sse<YieldingCountingHttp>, ImmediateTimer>;
 
 static STRESS_OUTPUTS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static YIELDING_HTTP_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -165,7 +168,7 @@ impl ClawHttp for StressScriptHttp {
         _cancel: Cancel<'a>,
     ) -> HttpResponseFuture<'a> {
         Box::pin(async move {
-            let text = if is_agent_iteration_request(&request.body) {
+            let text = if is_agent_iteration_request(request.body) {
                 stress_outputs()
                     .pop_front()
                     .expect("stress root chat called more times than scripted")
@@ -219,7 +222,7 @@ fn run_mem_stress_case(
     expected_outputs: &[String],
 ) {
     let root = mem_root("session-stress");
-    MemFs::default();
+    MemFs::new();
     install_stress_outputs(expected_outputs);
     let system =
         MemStressSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(&root)).unwrap();
@@ -378,7 +381,7 @@ fn fixed_width_output(case: &str, session: usize, turn: usize, output_bytes: usi
     }
     let mut output = String::with_capacity(output_bytes);
     output.push_str(&prefix);
-    output.extend(std::iter::repeat('x').take(output_bytes - prefix.len()));
+    output.extend(std::iter::repeat_n('x', output_bytes - prefix.len()));
     output
 }
 

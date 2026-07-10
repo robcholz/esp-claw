@@ -5,10 +5,10 @@
 //! returning a result to the conversation they steer the *agent graph*. A tool
 //! handler only has `&self`, so it cannot touch state directly — it routes
 //! through one of two seams:
-//! - **self-affecting** control (`end_conversation`) pushes a [`ControlSignal`]
+//! - **self-affecting** control (`conversation_end`) pushes a [`ControlSignal`]
 //!   onto the agent's own [`ControlSink`], drained each tick;
-//! - **graph-affecting** actions (`spawn_subagent`, `list_subagents`,
-//!   `watch_subagent`, `delete_subagent`) call the
+//! - **graph-affecting** actions (`subagent_spawn`, `subagent_list`,
+//!   `subagent_watch`, `subagent_delete`, `subagent_followup`) call the
 //!   [`AgentContext`](crate::agent::graph::AgentContext) façade, which emits a
 //!   [`GraphEffect`](crate::agent::graph::GraphEffect) (or reads a snapshot) via
 //!   the [`GraphHost`](crate::agent::graph::GraphHost) — applied by the
@@ -17,7 +17,7 @@
 //! Human approval is **not** a tool: it is raised by the permission layer (an
 //! `Ask` decision in `base_agent`), not requested or resolved by the model.
 //!
-//! Which tools an agent actually gets is a build-time knob: `spawn_subagent` and
+//! Which tools an agent actually gets is a build-time knob: `subagent_spawn` and
 //! its siblings only when its manifest enables spawning.
 //!
 //! Keeping these here means the iteration loop stays fully agnostic: it runs them
@@ -25,16 +25,19 @@
 
 mod delete_subagent;
 mod end_conversation;
+mod followup_subagent;
 mod list_spawnable_agents;
 mod list_subagents;
 mod spawn_subagent;
+mod tool_load;
+mod tool_search;
 mod watch_subagent;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use claw_permission::Resource;
-use claw_tool::{Tool, ToolError, ToolInvocation};
+use claw_tool::{Tool, ToolDiscoveryHandle, ToolError, ToolGroup, ToolInvocation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -42,9 +45,12 @@ use crate::agent::graph::{AgentContext, SpawnPolicy};
 
 use delete_subagent::DeleteSubagentTool;
 use end_conversation::EndConversationTool;
+use followup_subagent::FollowupSubagentTool;
 use list_spawnable_agents::ListSpawnableAgentsTool;
 use list_subagents::ListSubagentsTool;
 use spawn_subagent::SpawnSubagentTool;
+use tool_load::ToolLoadTool;
+use tool_search::ToolSearchTool;
 use watch_subagent::WatchSubagentTool;
 
 // -- Self-control seam ------------------------------------------------------
@@ -114,32 +120,64 @@ fn agent_resource(call: &ToolInvocation<'_>) -> Option<Resource> {
 // -- Tool builders ----------------------------------------------------------
 
 /// Build the agent's built-in tools over a control sink.
-pub(crate) fn internal_tools(sink: ControlSink) -> [Tool; 1] {
-    [Tool::from_sync(EndConversationTool { sink })]
+pub(crate) fn internal_tools(sink: ControlSink) -> ToolGroup {
+    ToolGroup::new(
+        "internal",
+        true,
+        [Tool::from_sync(EndConversationTool { sink })],
+    )
+}
+
+/// Build the always-visible tool-discovery tools over a [`ToolSet`]'s discovery
+/// bridge:
+/// - `tool_search` — list the hidden tool groups that can be loaded;
+/// - `tool_load` — reveal one group's tools for the next turn.
+///
+/// These keep the default tool surface small: the rest of an agent's tools stay
+/// registered and searchable but hidden until `tool_load` reveals them.
+pub(crate) fn discovery_tools(discovery: ToolDiscoveryHandle) -> ToolGroup {
+    ToolGroup::new(
+        "tool_discovery",
+        true,
+        [
+            Tool::from_sync(ToolSearchTool {
+                discovery: discovery.clone(),
+            }),
+            Tool::from_sync(ToolLoadTool { discovery }),
+        ],
+    )
 }
 
 /// Build the subagent-management tools, all scoped by the context's agent
-/// (or, for `list_spawnable_agents`, by that agent's spawn `policy`):
-/// - `list_spawnable_agents` — the menu of kinds this agent may spawn;
-/// - `spawn_subagent` — create a child (restricted to `policy`'s allowed kinds);
-/// - `list_subagents` — enumerate this agent's subtree;
-/// - `watch_subagent` — snapshot one descendant;
-/// - `delete_subagent` — remove one descendant (and its subtree).
-pub(crate) fn subagent_tools(context: Arc<AgentContext>, policy: SpawnPolicy) -> [Tool; 5] {
-    [
-        Tool::from_sync(ListSpawnableAgentsTool {
-            policy: policy.clone(),
-        }),
-        Tool::from_sync(SpawnSubagentTool {
-            context: Arc::clone(&context),
-            policy,
-        }),
-        Tool::from_sync(ListSubagentsTool {
-            context: Arc::clone(&context),
-        }),
-        Tool::from_sync(WatchSubagentTool {
-            context: Arc::clone(&context),
-        }),
-        Tool::from_sync(DeleteSubagentTool { context }),
-    ]
+/// (or, for `subagent_list_spawnable`, by that agent's spawn `policy`):
+/// - `subagent_list_spawnable` — the menu of kinds this agent may spawn;
+/// - `subagent_spawn` — create a child (restricted to `policy`'s allowed kinds);
+/// - `subagent_list` — enumerate this agent's subtree;
+/// - `subagent_watch` — snapshot one descendant;
+/// - `subagent_delete` — remove one descendant (and its subtree);
+/// - `subagent_followup` — cancel the target's current task and retask it.
+pub(crate) fn subagent_tools(context: Arc<AgentContext>, policy: SpawnPolicy) -> ToolGroup {
+    ToolGroup::new(
+        "subagent",
+        true,
+        [
+            Tool::from_sync(ListSpawnableAgentsTool {
+                policy: policy.clone(),
+            }),
+            Tool::from_sync(SpawnSubagentTool {
+                context: Arc::clone(&context),
+                policy,
+            }),
+            Tool::from_sync(ListSubagentsTool {
+                context: Arc::clone(&context),
+            }),
+            Tool::from_sync(WatchSubagentTool {
+                context: Arc::clone(&context),
+            }),
+            Tool::from_sync(DeleteSubagentTool {
+                context: Arc::clone(&context),
+            }),
+            Tool::from_sync(FollowupSubagentTool { context }),
+        ],
+    )
 }

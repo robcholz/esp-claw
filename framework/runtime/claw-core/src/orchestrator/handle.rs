@@ -8,6 +8,7 @@ use claw_checkpoint::{
     CheckpointCoordinatorInitError, CheckpointStorage, FsCheckpointStorage,
     SharedCheckpointCoordinator,
 };
+use claw_interface::http::StreamingHttp;
 use claw_interface::{
     ClawExecutor, ClawFs, ClawHttp, ClawThread, ClawTimer, CoreAffinity, Priority, WorkerHandle,
 };
@@ -26,6 +27,10 @@ use super::{
     ENGINE_WORKER_STACK_SIZE,
 };
 
+type CheckpointSessions = dyn Fn(&SessionStore, Option<SessionId>) -> Result<(), SessionRegistryCheckpointError>
+    + Send
+    + Sync;
+
 /// A `Send + Sync` handle to a running orchestrator.
 ///
 /// Cloning is intentionally not provided: the handle owns the worker's lifetime
@@ -35,11 +40,7 @@ pub struct Orchestrator {
     command_tx: Sender<Command>,
     worker: Mutex<Option<WorkerHandle>>,
     pending_runtime_removals: Arc<Mutex<HashSet<SessionId>>>,
-    checkpoint_sessions: Box<
-        dyn Fn(&SessionStore, Option<SessionId>) -> Result<(), SessionRegistryCheckpointError>
-            + Send
-            + Sync,
-    >,
+    checkpoint_sessions: Box<CheckpointSessions>,
 }
 
 impl Orchestrator {
@@ -58,7 +59,7 @@ impl Orchestrator {
     ) -> Result<Self, OrchestratorBuildError>
     where
         Filesystem: ClawFs + 'static,
-        Http: ClawHttp + Default + 'static,
+        Http: ClawHttp + StreamingHttp + Default + 'static,
         Timer: ClawTimer + Default + 'static,
         Thread: ClawThread,
         Executor: ClawExecutor + 'static,
@@ -98,7 +99,7 @@ impl Orchestrator {
     ) -> Result<Self, OrchestratorBuildError>
     where
         Filesystem: ClawFs + 'static,
-        Http: ClawHttp + Default + 'static,
+        Http: ClawHttp + StreamingHttp + Default + 'static,
         Timer: ClawTimer + Default + 'static,
         Thread: ClawThread,
         Executor: ClawExecutor + 'static,

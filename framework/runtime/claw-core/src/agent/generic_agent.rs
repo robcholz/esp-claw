@@ -6,7 +6,7 @@
 //! "kind" from another is its [`AgentConfig`] — the system prompt, the tool set,
 //! the skills, and whether it may spawn. The model drives its own flow (ReAct):
 //! it reads, acts, and answers freely, ending a task only via the built-in
-//! `end_conversation` tool.
+//! `conversation_end` tool.
 //!
 //! Where an [`AgentConfig`] comes from lives in the factory. This module only
 //! consumes the resolved config.
@@ -20,6 +20,7 @@ use claw_checkpoint::{
     PartGeneration, PartStateBlob, PartStateSlice, StorageHint, StorageSizeHint,
 };
 use claw_context::{Block, BlockKind};
+use claw_interface::http::StreamingHttp;
 use claw_interface::{ClawFs, ClawHttp, ClawTimer};
 use claw_memory::{Compactor, TranscriptStore};
 use claw_permission::AllowAll;
@@ -50,7 +51,7 @@ const COMPACTION_SEGMENT_TOKEN_BUDGET: usize = 1500;
 
 /// The one agent type: a flat ReAct loop over a [`BaseAgent`], configured by an
 /// [`AgentConfig`]. No semantic FSM — `tick` forwards straight to the base.
-pub struct GenericAgent<H: ClawHttp, Timer: ClawTimer> {
+pub struct GenericAgent<H: ClawHttp + StreamingHttp, Timer: ClawTimer> {
     state: DurableState<GenericAgentState>,
     base: BaseAgent<H, Timer>,
 }
@@ -80,7 +81,7 @@ impl DurableStateCodec for GenericAgentState {
     }
 }
 
-impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
+impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     /// Build a generic agent with `id`, configured by `config`.
     ///
     /// The LLM client is built inside the base agent from `llm_config` over the
@@ -98,9 +99,9 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     ///
     /// `tools` is prepared by the factory from the central tool registry plus
     /// manifest-local tools. This layer only adds graph tools that require a
-    /// [`GraphHost`]: `spawn_subagent` and its inspection/delete siblings when
+    /// [`GraphHost`]: `subagent_spawn` and its inspection/delete siblings when
     /// `config.spawn_enabled`. The base agent then adds its built-in self-control
-    /// tool (`end_conversation`).
+    /// tool (`conversation_end`).
     ///
     /// `inherited_context` is the scope-layered prose injected from above
     /// (Global -> Session), handed straight to the base agent so it renders ahead
@@ -109,6 +110,7 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     /// # Errors
     ///
     /// [`GenericAgentBuildError`] when tool assembly or base construction fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn new<F: ClawFs + 'static>(
         id: AgentId,
         llm_config: ClawApiConfig,
@@ -116,7 +118,6 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
         config: AgentConfig,
         mut tools: ToolSet,
         host: Arc<dyn GraphHost>,
-        _is_root: bool,
         inherited_context: Arc<[Block<'static>]>,
     ) -> Result<Self, GenericAgentBuildError>
     where
@@ -135,9 +136,7 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
         // Graph-affecting tools need a back-channel.
         let context = Arc::new(AgentContext::new(id, host));
         if config.spawn_enabled {
-            for tool in subagent_tools(Arc::clone(&context), config.spawn_policy) {
-                tools.add_tool(tool)?;
-            }
+            tools.add_group(subagent_tools(Arc::clone(&context), config.spawn_policy))?;
         }
 
         // The soft-hide "retry then fail" budget is the agent's BlockPolicy.
@@ -202,7 +201,7 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     }
 }
 
-impl<H: ClawHttp, Timer: ClawTimer> Agent for GenericAgent<H, Timer> {
+impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> Agent for GenericAgent<H, Timer> {
     fn send_command(&mut self, command: AgentCommand) -> Result<(), AgentCommandError> {
         self.base.send_command(command)
     }
@@ -243,7 +242,7 @@ impl<H: ClawHttp, Timer: ClawTimer> Agent for GenericAgent<H, Timer> {
     }
 }
 
-impl<H: ClawHttp, Timer: ClawTimer> DurablePart for GenericAgent<H, Timer> {
+impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> DurablePart for GenericAgent<H, Timer> {
     fn name(&self) -> &'static str {
         "generic-agent"
     }

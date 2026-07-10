@@ -4,23 +4,27 @@ use std::sync::{Arc, Mutex};
 
 use claw_skill::{SkillError, SkillId, SkillSet};
 use claw_tool::{
-    tool_metadata, SyncToolHandler, Tool, ToolError, ToolInvocation, ToolInvokeError, ToolOutput,
-    ToolSpec,
+    tool_metadata, SyncToolHandler, Tool, ToolError, ToolGroup, ToolInvocation, ToolInvokeError,
+    ToolOutput, ToolSpec,
 };
 use serde_json::Value;
 
 use super::lock_skill_set;
 
-pub(super) fn skill_tools(skills: Arc<Mutex<SkillSet>>) -> Vec<Tool> {
-    vec![
-        Tool::from_sync(ListSkillTool {
-            skills: Arc::clone(&skills),
-        }),
-        Tool::from_sync(ActivateSkillTool {
-            skills: Arc::clone(&skills),
-        }),
-        Tool::from_sync(ReloadSkillsTool { skills }),
-    ]
+pub(super) fn skill_tools(skills: Arc<Mutex<SkillSet>>) -> ToolGroup {
+    ToolGroup::new(
+        "skill",
+        true,
+        [
+            Tool::from_sync(ListSkillTool {
+                skills: Arc::clone(&skills),
+            }),
+            Tool::from_sync(ActivateSkillTool {
+                skills: Arc::clone(&skills),
+            }),
+            Tool::from_sync(ReloadSkillsTool { skills }),
+        ],
+    )
 }
 
 /// Serves the available-skills JSON catalog resolved from the agent's SkillSet.
@@ -29,7 +33,7 @@ struct ListSkillTool {
 }
 
 impl ToolSpec for ListSkillTool {
-    tool_metadata!("list_skill");
+    tool_metadata!("skill_list");
 }
 
 impl SyncToolHandler for ListSkillTool {
@@ -54,7 +58,7 @@ struct ActivateSkillTool {
 }
 
 impl ToolSpec for ActivateSkillTool {
-    tool_metadata!("activate_skill");
+    tool_metadata!("skill_activate");
 }
 
 impl SyncToolHandler for ActivateSkillTool {
@@ -82,14 +86,14 @@ impl SyncToolHandler for ActivateSkillTool {
             }
             None => {
                 return Err(ToolError::InvokeRejected(
-                    "`skill_id` is required: pass the id of a skill from list_skill.".to_string(),
+                    "`skill_id` is required: pass the id of a skill from skill_list.".to_string(),
                 )
                 .into());
             }
         };
         if skill_id.is_empty() {
             return Err(ToolError::InvokeRejected(
-                "`skill_id` is required: pass the id of a skill from list_skill.".to_string(),
+                "`skill_id` is required: pass the id of a skill from skill_list.".to_string(),
             )
             .into());
         }
@@ -101,7 +105,7 @@ impl SyncToolHandler for ActivateSkillTool {
                 ok: true,
             }),
             Err(SkillError::NotFound(_)) => Err(ToolError::InvokeRejected(format!(
-                "unknown skill \"{skill_id}\"; call list_skill to see what is available."
+                "unknown skill \"{skill_id}\"; call skill_list to see what is available."
             ))
             .into()),
             Err(error) => Ok(ToolOutput {
@@ -118,7 +122,7 @@ struct ReloadSkillsTool {
 }
 
 impl ToolSpec for ReloadSkillsTool {
-    tool_metadata!("reload_skills");
+    tool_metadata!("skill_reload");
 }
 
 impl SyncToolHandler for ReloadSkillsTool {
@@ -131,7 +135,7 @@ impl SyncToolHandler for ReloadSkillsTool {
             });
         }
         Ok(ToolOutput {
-            output: "Skills refreshed. Use list_skill to inspect the catalog.".to_string(),
+            output: "Skills refreshed. Use skill_list to inspect the catalog.".to_string(),
             ok: true,
         })
     }
