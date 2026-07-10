@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -13,7 +16,7 @@ use serde_json::{json, Value};
 use support::{assistant_text, csv_dicts, drain_until_turn_ended, llm_config, persistence};
 use tempdir::TempDir;
 
-type PersistenceFailureSystem = AgentSystem<DiskFs, PersistenceFailureHttp, ImmediateTimer>;
+type PersistenceFailureSystem = AgentSystem<DiskFs, Sse<PersistenceFailureHttp>, ImmediateTimer>;
 
 static PERSISTENCE_FAILURE_LOCK: Mutex<()> = Mutex::new(());
 static PERSISTENCE_FAILURE_REPLIES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -107,10 +110,7 @@ fn setup_disk_state(root: &str, setup: &str) {
 
 fn assert_startup_error(root: &str, fixture: &Fixture) {
     install_replies(Vec::new());
-    let error = match PersistenceFailureSystem::new::<StdThread, TokioExecutor>(
-        llm_config(),
-        persistence(root),
-    ) {
+    let error = match PersistenceFailureSystem::new::<StdThread, TokioExecutor>(persistence(root)) {
         Ok(_) => panic!("case {}: startup should fail", fixture.case),
         Err(error) => error.to_string(),
     };
@@ -120,8 +120,10 @@ fn assert_startup_error(root: &str, fixture: &Fixture) {
 fn assert_submit_error(root: &str, fixture: &Fixture) {
     install_replies(Vec::new());
     let system =
-        PersistenceFailureSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(root))
-            .unwrap();
+        PersistenceFailureSystem::new::<StdThread, TokioExecutor>(persistence(root)).unwrap();
+    system
+        .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+        .unwrap();
     let session = system.new_session();
     let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.submit(format!("trigger {}", fixture.case))).unwrap();
@@ -140,8 +142,10 @@ fn assert_tool_error(root: &str, fixture: &Fixture) {
         assistant_text(&fixture.final_output),
     ]);
     let system =
-        PersistenceFailureSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(root))
-            .unwrap();
+        PersistenceFailureSystem::new::<StdThread, TokioExecutor>(persistence(root)).unwrap();
+    system
+        .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+        .unwrap();
     let session = system.new_session();
     let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.submit(format!("trigger {}", fixture.case))).unwrap();

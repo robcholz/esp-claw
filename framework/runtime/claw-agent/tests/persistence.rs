@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -16,7 +19,9 @@ use claw_interface::{
     HttpResponseFuture, HttpStatusCode, ImmediateTimer, MemFs, SharedScriptHttp, StdThread,
     TokioExecutor,
 };
-use claw_tool::{SyncToolHandler, Tool, ToolInvocation, ToolOutput, ToolResult, ToolSpec};
+use claw_tool::{
+    SyncToolHandler, Tool, ToolGroup, ToolInvocation, ToolOutput, ToolResult, ToolSpec,
+};
 use futures_lite::future::block_on;
 use serde_json::{json, Value};
 use support::{
@@ -25,8 +30,9 @@ use support::{
 };
 use tempdir::TempDir;
 
-type DiskAgentSystem = AgentSystem<DiskFs, BlockingHttpAdapter<SharedScriptHttp>, ImmediateTimer>;
-type RecordingDiskAgentSystem = AgentSystem<DiskFs, RecordingHttp, ImmediateTimer>;
+type DiskAgentSystem =
+    AgentSystem<DiskFs, Sse<BlockingHttpAdapter<SharedScriptHttp>>, ImmediateTimer>;
+type RecordingDiskAgentSystem = AgentSystem<DiskFs, Sse<RecordingHttp>, ImmediateTimer>;
 
 static RECORDING_HTTP_LOCK: Mutex<()> = Mutex::new(());
 static RECORDING_HTTP_REPLIES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -62,7 +68,7 @@ impl ClawHttp for RecordingHttp {
 #[test]
 fn sessions_restore_from_checkpoint_after_rebuild() {
     let _script = serialize_script();
-    MemFs::default();
+    MemFs::new();
     let root = mem_root("persist-session-registry");
 
     let first = {
@@ -83,7 +89,7 @@ fn sessions_restore_from_checkpoint_after_rebuild() {
 #[test]
 fn tool_registry_start_state_writes_checkpoint() {
     let _script = serialize_script();
-    MemFs::default();
+    MemFs::new();
     let root = mem_root("persist-tool-registry");
     let system = build_mem_system(&root, Vec::new());
 
@@ -97,7 +103,7 @@ fn tool_registry_start_state_writes_checkpoint() {
 #[test]
 fn tool_registry_direct_mutations_checkpoint_and_restore() {
     let _script = serialize_script();
-    MemFs::default();
+    MemFs::new();
     let root = mem_root("persist-tool-registry-direct");
     let tool_name = "checkpoint_echo";
 
@@ -105,7 +111,11 @@ fn tool_registry_direct_mutations_checkpoint_and_restore() {
         let system = build_mem_system(&root, Vec::new());
         system
             .tool_registry()
-            .register(Tool::from_sync(CheckpointEchoTool))
+            .register_group(ToolGroup::new(
+                "checkpoint_echo",
+                true,
+                [Tool::from_sync(CheckpointEchoTool)],
+            ))
             .unwrap();
         assert_eq!(tool_registry_enabled::<MemFs>(&root, tool_name), Some(true));
 
@@ -120,7 +130,11 @@ fn tool_registry_direct_mutations_checkpoint_and_restore() {
     let system = build_mem_system(&root, Vec::new());
     system
         .tool_registry()
-        .register(Tool::from_sync(CheckpointEchoTool))
+        .register_group(ToolGroup::new(
+            "checkpoint_echo",
+            true,
+            [Tool::from_sync(CheckpointEchoTool)],
+        ))
         .unwrap();
     system.tool_registry().disable(tool_name).unwrap();
 
@@ -137,7 +151,7 @@ fn tool_registry_direct_mutations_checkpoint_and_restore() {
 #[test]
 fn tool_registry_keeps_only_two_checkpoints_across_fifty_four_registrations() {
     let _script = serialize_script();
-    MemFs::default();
+    MemFs::new();
     let root = mem_root("persist-tool-registry-two-slots");
     let checkpoint_root = format!("{root}/checkpoint");
     let system = build_mem_system(&root, Vec::new());
@@ -145,9 +159,13 @@ fn tool_registry_keeps_only_two_checkpoints_across_fifty_four_registrations() {
     for index in 1..=54 {
         system
             .tool_registry()
-            .register(Tool::from_sync(NumberedCheckpointTool {
-                name: format!("checkpoint-tool-{index}"),
-            }))
+            .register_group(ToolGroup::new(
+                format!("checkpoint-tool-{index}"),
+                true,
+                [Tool::from_sync(NumberedCheckpointTool {
+                    name: format!("checkpoint-tool-{index}"),
+                })],
+            ))
             .unwrap();
     }
 
@@ -241,16 +259,8 @@ fn session_transcript_history_survives_disk_rebuild_and_reenters_llm_context() {
         assert!(events
             .iter()
             .any(|event| matches!(event, SessionEvent::Output { text } if text == "first persisted reply")));
-        assert_disk_file_contains(
-            &root,
-            "transcript/1.jsonl",
-            "first persisted user",
-        );
-        assert_disk_file_contains(
-            &root,
-            "transcript/1.jsonl",
-            "first persisted reply",
-        );
+        assert_disk_file_contains(&root, "transcript/1.jsonl", "first persisted user");
+        assert_disk_file_contains(&root, "transcript/1.jsonl", "first persisted reply");
         session
     };
 
@@ -444,12 +454,20 @@ impl SyncToolHandler for CheckpointEchoTool {
 
 fn build_disk_system(root: &str, bodies: Vec<String>) -> DiskAgentSystem {
     install_script(bodies);
-    DiskAgentSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(root)).unwrap()
+    let system = DiskAgentSystem::new::<StdThread, TokioExecutor>(persistence(root)).unwrap();
+    system
+        .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+        .unwrap();
+    system
 }
 
 fn build_recording_disk_system(root: &str) -> RecordingDiskAgentSystem {
-    RecordingDiskAgentSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(root))
-        .unwrap()
+    let system =
+        RecordingDiskAgentSystem::new::<StdThread, TokioExecutor>(persistence(root)).unwrap();
+    system
+        .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+        .unwrap();
+    system
 }
 
 fn install_recording_replies(replies: Vec<String>) {

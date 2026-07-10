@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use async_channel::Receiver;
+use claw_interface::http::StreamingHttp;
 use claw_interface::{ClawFs, ClawHttp, ClawTimer};
 use futures_core::Stream;
 
@@ -52,7 +53,7 @@ impl Future for EnginePoll<'_> {
 impl<Filesystem, Http, Timer> Engine<Filesystem, Http, Timer>
 where
     Filesystem: ClawFs + 'static,
-    Http: ClawHttp + Default + 'static,
+    Http: ClawHttp + StreamingHttp + Default + 'static,
     Timer: ClawTimer + Default + 'static,
 {
     pub(in crate::orchestrator::engine) async fn run(
@@ -102,6 +103,13 @@ where
                         inflight.push_back(future);
                     }
                 }
+                EngineEvent::Command(Some(Command::SetReasoningEffort {
+                    session,
+                    effort,
+                    ack,
+                })) => {
+                    let _ = ack.try_send(self.set_reasoning_effort(session, effort));
+                }
                 EngineEvent::Command(Some(Command::CloseSession { session, ack })) => {
                     let (result, future) = self.close_session(session);
                     let _ = ack.try_send(result);
@@ -133,6 +141,7 @@ where
                 }
                 Command::Submit { ack, .. }
                 | Command::Control { ack, .. }
+                | Command::SetReasoningEffort { ack, .. }
                 | Command::CloseSession { ack, .. }
                 | Command::DeleteSession { ack, .. } => {
                     let _ = ack.try_send(Err(SessionControlError::WorkerStopped));

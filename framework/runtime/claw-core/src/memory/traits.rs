@@ -24,7 +24,7 @@ use std::sync::Arc;
 use claw_context::ContextSink;
 use claw_interface::ClawFs;
 use claw_memory::TranscriptStore;
-use claw_tool::Tool;
+use claw_tool::ToolGroup;
 use serde_json::{json, Value};
 
 /// The read view of the conversation transcript: the one interface request
@@ -78,10 +78,6 @@ pub trait Transcript: History {
     /// Commit the model's answer, closing the open turn.
     fn commit_assistant(&self, commit: AssistantCommit<'_>);
 
-    /// Commit a materialized assistant+tool patch (a JSON array), closing the
-    /// open turn.
-    fn commit_patch(&self, patch: &Value);
-
     /// Append a materialized assistant+tool patch (a JSON array) into the open
     /// turn **without** closing it.
     ///
@@ -93,7 +89,7 @@ pub trait Transcript: History {
     /// [`append_user`](Self::append_user) — closes the turn.
     fn append_patch(&self, patch: &Value);
 
-    /// Commit the agent's closing message (from `end_conversation`).
+    /// Commit the agent's closing message (from `conversation_end`).
     fn commit_ended(&self, final_message: &str);
 
     /// Discard the still-open turn without committing any of its messages.
@@ -134,11 +130,6 @@ impl<F: ClawFs + 'static> Transcript for TranscriptStore<F> {
                 self.push_patch(&json!([{ "role": "assistant", "content": text }]));
             }
         }
-        self.commit_open_turn();
-    }
-
-    fn commit_patch(&self, patch: &Value) {
-        self.push_patch(patch);
         self.commit_open_turn();
     }
 
@@ -197,7 +188,7 @@ pub trait ContextAdapter {
     /// Added into the agent's tool set when the adapter is registered. Tool names
     /// must be globally unique across the agent's tools (a clash is rejected at
     /// registration). The default provides no tools.
-    fn tools(&self) -> Vec<Tool> {
-        Vec::new()
+    fn tools(&self) -> Option<ToolGroup> {
+        None
     }
 }

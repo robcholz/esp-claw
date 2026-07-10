@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
-use claw_api::InitError;
 use claw_tool::ToolSetError;
 
 use super::{ApprovalId, IterationLoopError};
@@ -20,7 +19,7 @@ pub(crate) enum AgentCommand {
     /// until that boundary.
     AppendMessage(String),
     /// Abandon the current task. (Orchestrator-initiated hard stop — distinct
-    /// from the agent ending itself via `end_conversation`.) Being disruptive,
+    /// from the agent ending itself via `conversation_end`.) Being disruptive,
     /// it discards the still-open turn instead of writing a marker, so cancelled
     /// partial work leaves no transcript trace.
     Cancel {
@@ -143,7 +142,7 @@ pub(crate) enum TickOutcome {
         /// A human-readable description of what needs approving.
         summary: String,
     },
-    /// Terminal: the agent ended the task itself (via `end_conversation`). The
+    /// Terminal: the agent ended the task itself (via `conversation_end`). The
     /// agent returns to idle and may be re-tasked.
     Ended {
         /// The agent's closing message.
@@ -182,10 +181,6 @@ pub(crate) enum AgentRunError {
 /// Failure assembling a [`super::BaseAgent`] in [`super::BaseAgent::build`].
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum BaseAgentBuildError {
-    /// The per-agent LLM client could not be initialized from the supplied
-    /// [`ClawApiConfig`](claw_api::ClawApiConfig).
-    #[error(transparent)]
-    Llm(#[from] InitError),
     /// Merging the built-in tool group onto the caller's tools hit a name clash.
     #[error(transparent)]
     Tools(#[from] ToolSetError),

@@ -6,20 +6,21 @@
 //! "kind" from another is its [`AgentConfig`] — the system prompt, the tool set,
 //! the skills, and whether it may spawn. The model drives its own flow (ReAct):
 //! it reads, acts, and answers freely, ending a task only via the built-in
-//! `end_conversation` tool.
+//! `conversation_end` tool.
 //!
 //! Where an [`AgentConfig`] comes from lives in the factory. This module only
 //! consumes the resolved config.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use claw_api::{ClawApiAsync, ClawApiConfig, InitError};
+use claw_api::{ClawApiConfig, InitError};
 use claw_checkpoint::{
     ChangePatternHint, DurablePart, DurablePartError, DurableState, DurableStateCodec,
     PartGeneration, PartStateBlob, PartStateSlice, StorageHint, StorageSizeHint,
 };
 use claw_context::{Block, BlockKind};
+use claw_interface::http::StreamingHttp;
 use claw_interface::{ClawFs, ClawHttp, ClawTimer};
 use claw_memory::{Compactor, TranscriptStore};
 use claw_permission::AllowAll;
@@ -34,6 +35,7 @@ use crate::agent::config::AgentConfig;
 use crate::agent::graph::{AgentContext, GraphHost};
 use crate::agent::tools::subagent_tools;
 use crate::agent::{Agent, AgentTickFuture};
+use crate::config::ClawApiManager;
 use crate::event::EventSink;
 use crate::memory::{
     CompactionPolicy, ContextAdapter, LlmCompactor, RecentMessagesContextAdapter,
@@ -50,7 +52,7 @@ const COMPACTION_SEGMENT_TOKEN_BUDGET: usize = 1500;
 
 /// The one agent type: a flat ReAct loop over a [`BaseAgent`], configured by an
 /// [`AgentConfig`]. No semantic FSM — `tick` forwards straight to the base.
-pub struct GenericAgent<H: ClawHttp, Timer: ClawTimer> {
+pub struct GenericAgent<H: ClawHttp + StreamingHttp, Timer: ClawTimer> {
     state: DurableState<GenericAgentState>,
     base: BaseAgent<H, Timer>,
 }
@@ -80,12 +82,11 @@ impl DurableStateCodec for GenericAgentState {
     }
 }
 
-impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
+impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     /// Build a generic agent with `id`, configured by `config`.
     ///
-    /// The LLM client is built inside the base agent from `llm_config` over the
-    /// injected `http`/`timer` transports — the caller passes configuration, not a
-    /// pre-constructed client.
+    /// The unconfigured LLM client is built inside the base agent over the
+    /// injected `http`/`timer` transports and configured at turn start.
     ///
     /// The transcript store is supplied by the caller. The factory owns durable
     /// storage layout decisions (root session id vs. subagent id, directory
@@ -98,9 +99,9 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     ///
     /// `tools` is prepared by the factory from the central tool registry plus
     /// manifest-local tools. This layer only adds graph tools that require a
-    /// [`GraphHost`]: `spawn_subagent` and its inspection/delete siblings when
+    /// [`GraphHost`]: `subagent_spawn` and its inspection/delete siblings when
     /// `config.spawn_enabled`. The base agent then adds its built-in self-control
-    /// tool (`end_conversation`).
+    /// tool (`conversation_end`).
     ///
     /// `inherited_context` is the scope-layered prose injected from above
     /// (Global -> Session), handed straight to the base agent so it renders ahead
@@ -109,15 +110,15 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     /// # Errors
     ///
     /// [`GenericAgentBuildError`] when tool assembly or base construction fails.
+    #[allow(clippy::too_many_arguments)]
     pub fn new<F: ClawFs + 'static>(
         id: AgentId,
-        llm_config: ClawApiConfig,
         store: TranscriptStore<F>,
         config: AgentConfig,
         mut tools: ToolSet,
         host: Arc<dyn GraphHost>,
-        _is_root: bool,
         inherited_context: Arc<[Block<'static>]>,
+        api_manager: Arc<RwLock<ClawApiManager>>,
     ) -> Result<Self, GenericAgentBuildError>
     where
         H: Default + 'static,
@@ -127,7 +128,6 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
         // advances it as it summarizes; the recent-tail adapter renders only the
         // turns past it. This conversation-memory policy belongs to GenericAgent,
         // not BaseAgent.
-        let compaction_llm_config = llm_config.clone();
         let cursor = SummaryCursor::new();
         let recent = RecentMessagesContextAdapter::new(store.clone(), cursor.clone());
         let rolling_summary_store = store.clone();
@@ -135,14 +135,11 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
         // Graph-affecting tools need a back-channel.
         let context = Arc::new(AgentContext::new(id, host));
         if config.spawn_enabled {
-            for tool in subagent_tools(Arc::clone(&context), config.spawn_policy) {
-                tools.add_tool(tool)?;
-            }
+            tools.add_group(subagent_tools(Arc::clone(&context), config.spawn_policy))?;
         }
 
         // The soft-hide "retry then fail" budget is the agent's BlockPolicy.
         let base_config = BaseAgentConfig {
-            llm_config,
             store,
             tools,
             skills: config.skills,
@@ -153,9 +150,7 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
             block_retries: config.tool_block_retries,
         };
         let mut base = BaseAgent::build(base_config)?;
-        let compaction_llm = ClawApiAsync::<H, Timer>::init_default(compaction_llm_config)
-            .map_err(GenericAgentBuildError::CompactionLlm)?;
-        let compactor: Arc<dyn Compactor> = Arc::new(LlmCompactor::new(compaction_llm));
+        let compactor: Arc<dyn Compactor> = Arc::new(LlmCompactor::<H, Timer>::new(api_manager));
         let rolling_summary = RollingSummaryContextAdapter::new(
             rolling_summary_store,
             compactor,
@@ -202,7 +197,7 @@ impl<H: ClawHttp, Timer: ClawTimer> GenericAgent<H, Timer> {
     }
 }
 
-impl<H: ClawHttp, Timer: ClawTimer> Agent for GenericAgent<H, Timer> {
+impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> Agent for GenericAgent<H, Timer> {
     fn send_command(&mut self, command: AgentCommand) -> Result<(), AgentCommandError> {
         self.base.send_command(command)
     }
@@ -237,13 +232,17 @@ impl<H: ClawHttp, Timer: ClawTimer> Agent for GenericAgent<H, Timer> {
         }
     }
 
+    fn set_llm_config(&mut self, config: ClawApiConfig) -> Result<(), InitError> {
+        self.base.set_llm_config(config)
+    }
+
     fn tick(&mut self, events: EventSink) -> AgentTickFuture<'_> {
         // Flat: no FSM, no per-phase gating — the model drives its own flow.
         Box::pin(async move { self.base.tick(&events).await })
     }
 }
 
-impl<H: ClawHttp, Timer: ClawTimer> DurablePart for GenericAgent<H, Timer> {
+impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> DurablePart for GenericAgent<H, Timer> {
     fn name(&self) -> &'static str {
         "generic-agent"
     }
@@ -273,8 +272,4 @@ pub enum GenericAgentBuildError {
     /// The underlying [`BaseAgent`] could not be built.
     #[error(transparent)]
     Base(#[from] BaseAgentBuildError),
-    /// The compaction LLM client could not be initialized from the supplied
-    /// [`ClawApiConfig`].
-    #[error("failed to initialize the compaction LLM client: {0}")]
-    CompactionLlm(#[source] InitError),
 }

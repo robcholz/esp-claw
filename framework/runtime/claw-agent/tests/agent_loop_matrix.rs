@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,8 +13,8 @@ use claw_interface::{
     ImmediateTimer, MemFs, StdThread, TokioExecutor,
 };
 use claw_tool::{
-    SyncToolHandler, Tool, ToolError, ToolInvocation, ToolInvokeError, ToolOutput, ToolResult,
-    ToolSpec,
+    SyncToolHandler, Tool, ToolError, ToolGroup, ToolInvocation, ToolInvokeError, ToolOutput,
+    ToolResult, ToolSpec,
 };
 use futures_lite::future::block_on;
 use serde_json::{json, Value};
@@ -19,7 +22,7 @@ use support::{
     assistant_text, csv_dicts, drain_until_turn_ended, llm_config, mem_root, persistence,
 };
 
-type MatrixAgentSystem = AgentSystem<MemFs, AgentLoopHttp, ImmediateTimer>;
+type MatrixAgentSystem = AgentSystem<MemFs, Sse<AgentLoopHttp>, ImmediateTimer>;
 
 static AGENT_LOOP_LOCK: Mutex<()> = Mutex::new(());
 static AGENT_REPLIES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -62,7 +65,7 @@ fn agent_loop_csv_tool_matrix_runs_tools_and_feeds_results_to_next_iteration() {
         );
         assert_eq!(
             tools_events(&events),
-            vec![vec!["matrix_echo".to_string()]],
+            vec!["matrix_echo".to_string()],
             "case {case}"
         );
         assert!(
@@ -208,7 +211,11 @@ impl SyncToolHandler for MatrixTool {
 }
 
 fn build_matrix_system(root: &str) -> MatrixAgentSystem {
-    MatrixAgentSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(root)).unwrap()
+    let system = MatrixAgentSystem::new::<StdThread, TokioExecutor>(persistence(root)).unwrap();
+    system
+        .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+        .unwrap();
+    system
 }
 
 fn apply_registry_ops(system: &MatrixAgentSystem, operations: &str, behavior: MatrixToolBehavior) {
@@ -216,7 +223,11 @@ fn apply_registry_ops(system: &MatrixAgentSystem, operations: &str, behavior: Ma
         match operation {
             "register" => system
                 .tool_registry()
-                .register(Tool::from_sync(MatrixTool { behavior }))
+                .register_group(ToolGroup::new(
+                    "matrix",
+                    true,
+                    [Tool::from_sync(MatrixTool { behavior })],
+                ))
                 .unwrap(),
             "start" => system.start_all().unwrap(),
             "stop" => system.stop_all().unwrap(),
@@ -471,11 +482,11 @@ fn reasoning_fragments(events: &[SessionEvent]) -> Vec<String> {
         .collect()
 }
 
-fn tools_events(events: &[SessionEvent]) -> Vec<Vec<String>> {
+fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Tools { names } => Some(names.clone()),
+            SessionEvent::ToolCall { name } => Some(name.clone()),
             _ => None,
         })
         .collect()

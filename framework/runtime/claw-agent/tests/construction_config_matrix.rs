@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::BTreeMap;
 
@@ -13,8 +16,32 @@ use serde_json::Value;
 use support::{assistant_text, csv_dicts, drain_until_turn_ended, mem_root};
 use tempdir::TempDir;
 
-type MemConstructionSystem = AgentSystem<MemFs, ConstructionHttp, ImmediateTimer>;
-type DiskConstructionSystem = AgentSystem<DiskFs, ConstructionHttp, ImmediateTimer>;
+type MemConstructionSystem = AgentSystem<MemFs, Sse<ConstructionHttp>, ImmediateTimer>;
+type DiskConstructionSystem = AgentSystem<DiskFs, Sse<ConstructionHttp>, ImmediateTimer>;
+
+#[test]
+fn turn_without_linked_api_reports_not_configured() {
+    MemFs::new();
+    let root = mem_root("construction-without-api");
+    let system =
+        MemConstructionSystem::new::<StdThread, TokioExecutor>(mem_persistence(&root, "none"))
+            .unwrap();
+    let session = system.new_session();
+    let (control, mut events) = system.open_session(session).unwrap();
+
+    block_on(control.submit("run without api".to_string())).unwrap();
+    let events = drain_until_turn_ended(&mut events);
+
+    assert!(
+        events.iter().any(|event| {
+            matches!(
+                event,
+                SessionEvent::Output { text } if text.contains("NotConfigured")
+            )
+        }),
+        "{events:?}"
+    );
+}
 
 #[test]
 fn construction_csv_config_matrix_validates_llm_config_and_skill_roots() {
@@ -30,7 +57,7 @@ fn construction_csv_config_matrix_validates_llm_config_and_skill_roots() {
 
         match field(&row, "fs") {
             "mem" => {
-                MemFs::default();
+                MemFs::new();
                 let root = mem_root("construction-config");
                 let persistence = mem_persistence(&root, field(&row, "skill_roots_mode"));
                 assert_construction_case::<MemConstructionSystem>(
@@ -98,7 +125,9 @@ impl ConstructionSystem for MemConstructionSystem {
         config: ClawApiConfig,
         persistence: AgentPersistenceConfig,
     ) -> Result<Self, claw_agent::AgentError> {
-        Self::new::<StdThread, TokioExecutor>(config, persistence)
+        let system = Self::new::<StdThread, TokioExecutor>(persistence)?;
+        system.link_api(config, claw_agent::ApiUsage::RootAgent, true)?;
+        Ok(system)
     }
 
     fn new_session(&self) -> claw_agent::SessionId {
@@ -118,7 +147,9 @@ impl ConstructionSystem for DiskConstructionSystem {
         config: ClawApiConfig,
         persistence: AgentPersistenceConfig,
     ) -> Result<Self, claw_agent::AgentError> {
-        Self::new::<StdThread, TokioExecutor>(config, persistence)
+        let system = Self::new::<StdThread, TokioExecutor>(persistence)?;
+        system.link_api(config, claw_agent::ApiUsage::RootAgent, true)?;
+        Ok(system)
     }
 
     fn new_session(&self) -> claw_agent::SessionId {

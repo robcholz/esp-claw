@@ -5,14 +5,15 @@
 //! into the internal [`ApprovalDecision`] it feeds back to the parked agent.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use claw_api::{ClawApiAsync, ClawApiConfig, InitError, RetryPolicy};
+use claw_api::{ClawApiAsync, InitError, RetryPolicy};
+use claw_interface::http::StreamingHttp;
 use claw_interface::{ClawHttp, ClawTimer};
 use claw_permission::{Action, PermissionDecision, RiskClass};
 use claw_tool::{
-    tool_metadata, SyncToolHandler, Tool, ToolError, ToolGate, ToolInvocation, ToolInvokeError,
-    ToolOutput, ToolRegistry, ToolSetError, ToolSpec,
+    tool_metadata, SyncToolHandler, Tool, ToolError, ToolGate, ToolGroup, ToolInvocation,
+    ToolInvokeError, ToolOutput, ToolRegistry, ToolSetError, ToolSpec,
 };
 use serde_json::{json, Value};
 
@@ -20,12 +21,13 @@ use crate::agent::{
     ApprovalDecision, ChatMessages, CompletedKind, InterruptionControl, IterationId, IterationLoop,
     IterationLoopError, IterationOutcome, IterationStep, SystemPrompt,
 };
+use crate::config::{ApiUsage, ClawApiManager};
 use crate::event::EventSink;
 use crate::orchestrator::control::DriveControl;
 
 const APPROVAL_RESOLVER_PROMPT: &str = r#"You resolve a user's natural-language reply to one pending permission request.
 
-You must call resolve_permission_reply exactly once.
+You must call permission_resolve_reply exactly once.
 
 Use:
 - decision="approve" only when the user clearly allows the pending request.
@@ -101,10 +103,10 @@ impl ResolvePermissionReplyTool {
 }
 
 impl ToolSpec for ResolvePermissionReplyTool {
-    tool_metadata!("resolve_permission_reply");
+    tool_metadata!("permission_resolve_reply");
 
     fn classify(&self, _call: &ToolInvocation<'_>) -> Action {
-        Action::new("resolve_permission_reply", RiskClass::Safe)
+        Action::new("permission_resolve_reply", RiskClass::Safe)
     }
 }
 
@@ -186,22 +188,35 @@ impl ToolGate for AllowGate {
 }
 
 pub(crate) async fn resolve_permission_reply<H, Timer>(
-    llm_config: ClawApiConfig,
+    api_manager: &Arc<RwLock<ClawApiManager>>,
     summary: &str,
     user_reply: &str,
     control: &DriveControl,
 ) -> Result<PermissionReplyResolution, ApprovalResolverError>
 where
-    H: ClawHttp + Default + 'static,
+    H: ClawHttp + StreamingHttp + Default + 'static,
     Timer: ClawTimer + Default + 'static,
 {
-    let mut llm = ClawApiAsync::<H, Timer>::init_default(llm_config)?;
+    let mut llm = ClawApiAsync::<H, Timer>::new(H::default(), Timer::default());
+    // Approval resolution runs on the root agent's config (its explicit binding,
+    // else the default). With no binding, the request reports NotConfigured.
+    if let Some(config) = api_manager
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_api(ApiUsage::RootAgent)
+    {
+        llm.set_config(config)?;
+    }
     let resolution = Arc::new(Mutex::new(None));
     // Approval classification uses an isolated local tool set.
     let mut tools = APPROVAL_TOOL_PARENT.tool_set();
-    tools.add_tool(Tool::from_sync(ResolvePermissionReplyTool::new(
-        Arc::clone(&resolution),
-    )))?;
+    tools.add_group(ToolGroup::new(
+        "permission",
+        true,
+        [Tool::from_sync(ResolvePermissionReplyTool::new(
+            Arc::clone(&resolution),
+        ))],
+    ))?;
     let tools = tools.begin()?;
     let gate = AllowGate;
     let resolver_control = ApprovalResolverControl::new();

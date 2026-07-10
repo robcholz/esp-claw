@@ -196,7 +196,7 @@ Group, scope, source, and extension points. (Mutability / band in Part B.)
 - **RecentContext / LiveState** — *History/Mode, Turn.* Recent raw
   messages/events/results; `LiveState` = volatile half of mode.
 - **OutputContract** — *Output, Agent/mode.* Conversation: NL answer/style.
-  Working: structured JSON (`actions`/`blockers`/`needs_approval`/`memory_updates`/
+  Working: structured JSON (`actions`/`blockers`/`needs_approval`/`memory.updates`/
   `next_step`). *Extends:* per-agent/mode contracts.
 
 ---

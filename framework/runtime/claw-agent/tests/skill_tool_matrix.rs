@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -15,7 +18,7 @@ use serde_json::{json, Value};
 use support::{assistant_text, csv_dicts, drain_until_turn_ended, llm_config};
 use tempdir::TempDir;
 
-type SkillToolSystem = AgentSystem<DiskFs, SkillToolHttp, ImmediateTimer>;
+type SkillToolSystem = AgentSystem<DiskFs, Sse<SkillToolHttp>, ImmediateTimer>;
 
 static SKILL_TOOL_LOCK: Mutex<()> = Mutex::new(());
 static SKILL_TOOL_STATE: Mutex<Option<SkillToolCaseState>> = Mutex::new(None);
@@ -38,14 +41,14 @@ fn skill_tools_csv_matrix_scans_roots_reloads_and_activates_documents() {
         materialize_root(&runtime_root);
 
         install_case(fixture.clone());
-        let system = SkillToolSystem::new::<StdThread, TokioExecutor>(
-            llm_config(),
-            AgentPersistenceConfig {
-                persistence_root,
-                skill_roots: vec![data_root.clone(), system_root.clone(), runtime_root.clone()],
-            },
-        )
+        let system = SkillToolSystem::new::<StdThread, TokioExecutor>(AgentPersistenceConfig {
+            persistence_root,
+            skill_roots: vec![data_root.clone(), system_root.clone(), runtime_root.clone()],
+        })
         .unwrap();
+        system
+            .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+            .unwrap();
         install_runtime_skill(&runtime_root);
 
         let session = system.new_session();
@@ -62,14 +65,14 @@ fn skill_tools_csv_matrix_scans_roots_reloads_and_activates_documents() {
         );
         assert_eq!(
             tools_events(&events),
-            vec![vec![
-                "list_skill".to_string(),
-                "activate_skill".to_string(),
-                "activate_skill".to_string(),
-                "reload_skills".to_string(),
-                "list_skill".to_string(),
-                "activate_skill".to_string(),
-            ]],
+            vec![
+                "skill_list".to_string(),
+                "skill_activate".to_string(),
+                "skill_activate".to_string(),
+                "skill_reload".to_string(),
+                "skill_list".to_string(),
+                "skill_activate".to_string(),
+            ],
             "case {}",
             fixture.case
         );
@@ -111,22 +114,22 @@ impl ClawHttp for SkillToolHttp {
                 };
                 match index {
                     0 => assistant_tool_calls(vec![
-                        call("call_list_before_reload", "list_skill", json!({})),
+                        call("call_list_before_reload", "skill_list", json!({})),
                         call(
                             "call_activate_alpha",
-                            "activate_skill",
+                            "skill_activate",
                             json!({ "skill_id": "alpha" }),
                         ),
                         call(
                             "call_activate_missing",
-                            "activate_skill",
+                            "skill_activate",
                             json!({ "skill_id": "ghost" }),
                         ),
-                        call("call_reload", "reload_skills", json!({})),
-                        call("call_list_after_reload", "list_skill", json!({})),
+                        call("call_reload", "skill_reload", json!({})),
+                        call("call_list_after_reload", "skill_list", json!({})),
                         call(
                             "call_activate_gamma",
-                            "activate_skill",
+                            "skill_activate",
                             json!({ "skill_id": "gamma" }),
                         ),
                     ]),
@@ -380,11 +383,11 @@ fn iteration_ids(events: &[SessionEvent]) -> Vec<IterationId> {
         .collect()
 }
 
-fn tools_events(events: &[SessionEvent]) -> Vec<Vec<String>> {
+fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Tools { names } => Some(names.clone()),
+            SessionEvent::ToolCall { name } => Some(name.clone()),
             _ => None,
         })
         .collect()

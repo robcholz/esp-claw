@@ -1,4 +1,7 @@
+#![allow(clippy::unwrap_used)]
+
 mod support;
+use support::Sse;
 
 use std::collections::BTreeMap;
 
@@ -10,7 +13,9 @@ use claw_checkpoint::DurablePart;
 use claw_interface::{
     BlockingHttpAdapter, ClawFs, DiskFs, ImmediateTimer, SharedScriptHttp, StdThread, TokioExecutor,
 };
-use claw_tool::{SyncToolHandler, Tool, ToolInvocation, ToolOutput, ToolResult, ToolSpec};
+use claw_tool::{
+    SyncToolHandler, Tool, ToolGroup, ToolInvocation, ToolOutput, ToolResult, ToolSpec,
+};
 use futures_lite::future::block_on;
 use futures_lite::StreamExt;
 use serde_json::Value;
@@ -20,7 +25,8 @@ use support::{
 };
 use tempdir::TempDir;
 
-type DiskAgentSystem = AgentSystem<DiskFs, BlockingHttpAdapter<SharedScriptHttp>, ImmediateTimer>;
+type DiskAgentSystem =
+    AgentSystem<DiskFs, Sse<BlockingHttpAdapter<SharedScriptHttp>>, ImmediateTimer>;
 
 #[test]
 fn submit_streams_csv_reply_cases() {
@@ -338,7 +344,11 @@ fn apply_tool_operations(system: &support::MemAgentSystem, operations: &str) -> 
                 let name = &operation["register:".len()..];
                 system
                     .tool_registry()
-                    .register(Tool::from_sync(CsvTool::new(name)))
+                    .register_group(ToolGroup::new(
+                        name,
+                        true,
+                        [Tool::from_sync(CsvTool::new(name))],
+                    ))
                     .map_err(|error| error.to_string())
             }
             _ if operation.starts_with("enable:") => {
@@ -425,12 +435,20 @@ fn expected_output_fragments(expected_output: &str) -> Vec<String> {
 
 fn try_build_mem_system(root: &str) -> Result<support::MemAgentSystem, AgentError> {
     install_script(Vec::<String>::new());
-    support::MemAgentSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(root))
+    let system = support::MemAgentSystem::new::<StdThread, TokioExecutor>(persistence(root))?;
+    system
+        .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+        .unwrap();
+    Ok(system)
 }
 
 fn try_build_disk_system(root: &str) -> Result<DiskAgentSystem, AgentError> {
     install_script(Vec::<String>::new());
-    DiskAgentSystem::new::<StdThread, TokioExecutor>(llm_config(), persistence(root))
+    let system = DiskAgentSystem::new::<StdThread, TokioExecutor>(persistence(root))?;
+    system
+        .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
+        .unwrap();
+    Ok(system)
 }
 
 fn disk_root(mode: &str, temp: &TempDir) -> String {
