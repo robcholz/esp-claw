@@ -1,23 +1,26 @@
 use std::sync::Arc;
 
-use claw_context::Block;
+use claw_context::{Block, BlockKind};
 use claw_interface::http::StreamingHttp;
 use claw_interface::{ClawFs, ClawHttp, ClawTimer};
-use claw_memory::TranscriptStore;
+use claw_memory::{Compactor, TranscriptStore};
 
-use crate::agent::base_agent::{AgentCommand, AgentId};
+use crate::agent::base_agent::{AgentCommand, BaseAgent, BaseAgentConfig};
 use crate::agent::config::{AgentConfig, AgentConfigError};
-use crate::agent::generic_agent::GenericAgent;
-use crate::agent::graph::GraphHost;
-use crate::agent::kind::AgentKind;
-use crate::agent::manifest::AgentManifest;
 use crate::agent::tools::discovery_tools;
-use crate::agent::Agent;
-use crate::memory::{agent_store, LongTermMemoryContextAdapter, ProfileContextAdapter};
+use crate::config::catalog as agent_catalog;
+use crate::memory::{
+    CompactionPolicy, ConversationHistoryContextAdapter, LlmCompactor,
+    LongTermMemoryContextAdapter, ProfileContextAdapter,
+};
+use crate::protocol::{AgentId, AgentKind, Message};
 
 use super::error::FsAgentCreateError;
-use super::layout::{join_storage_path, AgentPlacement};
-use super::FsAgentFactory;
+use super::{AgentEnvironment, FsAgentFactory, ProfileAccess};
+
+const COMPACTION_TRIGGER_TOKENS: usize = 6000;
+const COMPACTION_KEEP_RECENT_TOKENS: usize = 2000;
+const COMPACTION_SEGMENT_TOKEN_BUDGET: usize = 1500;
 
 impl<
         Filesystem: ClawFs + 'static,
@@ -25,14 +28,11 @@ impl<
         Timer: ClawTimer + Default + 'static,
     > FsAgentFactory<Filesystem, Http, Timer>
 {
-    /// Build an agent of `kind` with id `id` already tasked with `goal`, handing
-    /// it `host` as its back-channel to the agent graph. Used for both spawned
-    /// subagents and a session's root agent.
+    /// Build one agent of `kind`, already tasked with `goal`.
     ///
-    /// `placement` selects the durable transcript this agent attaches to: a
-    /// root keys its record by the stable session id (so it resumes across
-    /// restarts), a subagent by its agent id. It also decides root-only tool
-    /// wiring, so root/subagent identity has one source of truth.
+    /// Its owner supplies storage, profile access, inherited context, and any
+    /// extension tools through `environment`. The factory does not interpret
+    /// orchestration roles.
     ///
     /// # Errors
     ///
@@ -43,11 +43,9 @@ impl<
         &self,
         id: AgentId,
         kind: &AgentKind,
-        goal: String,
-        placement: AgentPlacement,
-        host: Arc<dyn GraphHost>,
-        inherited_context: Arc<[Block<'static>]>,
-    ) -> Result<Box<dyn Agent>, FsAgentCreateError> {
+        goal: Message,
+        environment: AgentEnvironment,
+    ) -> Result<BaseAgent<Http, Timer>, FsAgentCreateError> {
         let span = tracing::info_span!("agent.create");
         let _enter = span.enter();
         // The config is pure data. Registry tools are projected here, then
@@ -60,19 +58,17 @@ impl<
             }
             FsAgentCreateError::Config(error)
         })?;
-        let manifest = AgentManifest::for_kind(kind.as_str()).ok_or_else(|| {
-            FsAgentCreateError::Config(AgentConfigError::UnknownKind(kind.as_str().to_owned()))
-        })?;
-        let is_root = placement.is_root();
         let mut tools = self.tools.tool_set();
-        tools.retain_registry_groups(manifest.tool_groups);
+        tools.retain_registry_groups(config.tool_groups);
         tools.add_group(discovery_tools(tools.discovery()))?;
+        for extension in environment.extension_tools {
+            tools.add_group(extension)?;
+        }
 
         // Every agent gets a transcript for context management; `persists` only
-        // decides whether it is written to disk. Roots persist under
-        // `transcript/<session id>.jsonl`; subagents stay in memory.
-        let transcript_id = placement.transcript_id();
-        let store = if placement.persists() {
+        // decides whether it is written to disk.
+        let transcript_id = environment.transcript.id();
+        let store = if environment.transcript.persists() {
             match TranscriptStore::<Filesystem>::new(transcript_id, &self.transcript_dir) {
                 Ok(store) => store,
                 Err(error) => {
@@ -87,17 +83,20 @@ impl<
         } else {
             TranscriptStore::<Filesystem>::in_memory(transcript_id)
         };
-        // The LLM client and transport are built inside the agent. Its config is
-        // selected from the shared manager at the start of each turn.
-        let mut agent = match GenericAgent::<Http, Timer>::new(
-            id,
+        let conversation_history_store = store.clone();
+
+        // This is the single configured-agent assembly point. BaseAgent adds
+        // only its invariant built-ins (skill projection and conversation_end).
+        let base_config = BaseAgentConfig {
             store,
-            config,
             tools,
-            host,
-            inherited_context,
-            Arc::clone(&self.api_manager),
-        ) {
+            skills: config.skills,
+            agent_instruction: Block::new(BlockKind::AgentInstruction, config.system_prompt),
+            inherited_context: environment.inherited_context,
+            retry_policy: config.retry_policy,
+            block_retries: config.tool_block_retries,
+        };
+        let mut agent = match BaseAgent::<Http, Timer>::build(base_config) {
             Ok(agent) => agent,
             Err(error) => {
                 tracing::error!(
@@ -109,7 +108,32 @@ impl<
             }
         };
 
-        let profile_adapter = ProfileContextAdapter::new(self.profile.clone(), is_root);
+        let compactor: Box<dyn Compactor> = Box::new(LlmCompactor::<Http, Timer>::new(Arc::clone(
+            &self.api_manager,
+        )));
+        let conversation_history = ConversationHistoryContextAdapter::new(
+            conversation_history_store,
+            compactor,
+            CompactionPolicy::new(
+                COMPACTION_TRIGGER_TOKENS,
+                COMPACTION_KEEP_RECENT_TOKENS,
+                COMPACTION_SEGMENT_TOKEN_BUDGET,
+            ),
+        );
+        if let Err(error) = agent.register_context_adapter(Box::new(conversation_history)) {
+            tracing::error!(
+                name: "context_adapter_attach_failed",
+                agent = %id,
+                adapter = "conversation_history",
+                kind = %kind.as_str(),
+            );
+            return Err(FsAgentCreateError::Agent(error));
+        }
+
+        let profile_adapter = ProfileContextAdapter::new(
+            self.profile.clone(),
+            environment.profile == ProfileAccess::Writable,
+        );
         if let Err(error) = agent.register_context_adapter(Box::new(profile_adapter)) {
             tracing::error!(
                 name: "context_adapter_attach_failed",
@@ -121,8 +145,7 @@ impl<
         }
 
         let long_term = &self.long_term;
-        let agent_dir = join_storage_path(&long_term.agent_root_dir, kind.as_str());
-        let agent_memory = match agent_store::<Filesystem>(&agent_dir) {
+        let agent_memory = match long_term.agent_store(kind.as_str()) {
             Ok(store) => store,
             Err(error) => {
                 tracing::error!(
@@ -137,7 +160,6 @@ impl<
         let adapter = LongTermMemoryContextAdapter::new(
             agent_memory,
             long_term.global.clone(),
-            Arc::clone(&long_term.classifier),
             Arc::clone(&long_term.extractor),
         );
         if let Err(error) = agent.register_context_adapter(Box::new(adapter)) {
@@ -150,7 +172,7 @@ impl<
             return Err(FsAgentCreateError::LongTermContext(error));
         }
 
-        if !goal.trim().is_empty() {
+        if !goal.as_str().trim().is_empty() {
             if let Err(error) = agent.send_command(AgentCommand::AppendMessage(goal)) {
                 tracing::error!(
                     name: "goal_seed_failed",
@@ -162,21 +184,19 @@ impl<
         }
 
         tracing::info!(name: "created", agent = %id, kind = %kind.as_str());
-        Ok(Box::new(agent))
+        Ok(agent)
     }
 
     fn resolve_config(&self, kind: &AgentKind) -> Result<AgentConfig, AgentConfigError> {
-        let manifest = AgentManifest::for_kind(kind.as_str())
+        let manifest = agent_catalog::find(kind)
             .ok_or_else(|| AgentConfigError::UnknownKind(kind.as_str().to_owned()))?;
-        if !manifest.skills.is_empty() {
+        let runtime = manifest.runtime();
+        if !runtime.skills().is_empty() {
             tracing::info!(
                 name: "manifest_ids_catalog_only",
-                count = manifest.skills.len() as u64,
+                count = runtime.skills().len() as u64,
             );
         }
-        Ok(AgentConfig::from_manifest(
-            manifest,
-            self.skills.skill_set(),
-        ))
+        Ok(AgentConfig::from_manifest(runtime, self.skills.skill_set()))
     }
 }

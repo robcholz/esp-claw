@@ -6,7 +6,7 @@ use support::Sse;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
-use claw_agent::{AgentSystem, IterationId, SessionEvent, TurnCause, TurnId};
+use claw_agent::{AgentSystem, IterationId, Message, SessionEvent, StreamPart, TurnId, TurnOrigin};
 use claw_interface::{
     Cancel, ClawFs, ClawHttp, DiskFs, HttpJsonRequest, HttpResponse, HttpResponseFuture,
     HttpStatusCode, ImmediateTimer, StdThread, TokioExecutor,
@@ -413,9 +413,9 @@ fn run_phase(
     system
         .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
         .unwrap();
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
-    block_on(control.submit(input)).unwrap();
+    block_on(control.submit(Message::text(input))).unwrap();
     let events = drain_until_turn_ended(&mut events);
     drop(system);
 
@@ -464,7 +464,7 @@ fn assert_phase(result: &PhaseResult, expected_output: &str, case: &str) {
         result.events.first(),
         Some(&SessionEvent::TurnStarted {
             turn: TurnId(1),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         }),
         "case {case}"
     );
@@ -573,7 +573,7 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output { text } => Some(text.clone()),
+            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
             _ => None,
         })
         .collect()

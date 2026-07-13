@@ -6,7 +6,7 @@ use support::Sse;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
-use claw_agent::{AgentSystem, IterationId, SessionEvent, TurnCause, TurnId};
+use claw_agent::{AgentSystem, IterationId, Message, SessionEvent, StreamPart, TurnId, TurnOrigin};
 use claw_interface::{
     Cancel, ClawHttp, HttpJsonRequest, HttpResponse, HttpResponseFuture, HttpStatusCode,
     ImmediateTimer, MemFs, StdThread, TokioExecutor,
@@ -45,10 +45,10 @@ fn builtin_tools_csv_matrix_feeds_profile_memory_and_subagent_results_back_to_ll
         system
             .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
             .unwrap();
-        let session = system.new_session();
+        let session = system.new_session(claw_agent::SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
 
-        block_on(control.submit(format!("run builtin tool matrix {case}"))).unwrap();
+        block_on(control.submit(Message::text(format!("run builtin tool matrix {case}")))).unwrap();
         let events = drain_until_turn_ended(&mut events);
 
         assert_turn_bracket(&events, case);
@@ -203,7 +203,7 @@ fn tool_calls_for_sequence(sequence: &str) -> Vec<ToolCallSpec> {
                     "kind": "ghost",
                     "name": "bad",
                     "goal": "do impossible work",
-                    "termination": "manual",
+                    "foreground": false,
                 }),
             ),
         ],
@@ -311,7 +311,7 @@ fn assert_turn_bracket(events: &[SessionEvent], case: &str) {
         events.first(),
         Some(&SessionEvent::TurnStarted {
             turn: TurnId(1),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         }),
         "case {case}"
     );
@@ -336,7 +336,7 @@ fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::ToolCall { name } => Some(name.clone()),
+            SessionEvent::ToolCalls(StreamPart::Delta(call)) => Some(call.name.clone()),
             _ => None,
         })
         .collect()
@@ -346,7 +346,7 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output { text } => Some(text.clone()),
+            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
             _ => None,
         })
         .collect()

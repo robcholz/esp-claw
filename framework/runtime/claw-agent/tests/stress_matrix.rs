@@ -9,7 +9,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 use claw_agent::{
-    AgentSystem, SessionControl, SessionControlError, SessionEvent, SessionEventStream, SessionId,
+    AgentSystem, Message, SessionControl, SessionControlError, SessionEvent, SessionEventStream,
+    SessionId, StreamPart,
 };
 use claw_interface::{
     Cancel, ClawFs, ClawHttp, DiskFs, HttpError, HttpJsonRequest, HttpResponse, HttpResponseFuture,
@@ -74,7 +75,7 @@ fn stress_csv_session_registry_keeps_sorted_unique_ids_after_delete_and_create()
         let system = build_mem_system(&root, Vec::new());
 
         let initial = (0..initial_sessions)
-            .map(|_| system.new_session())
+            .map(|_| system.new_session(claw_agent::SessionPersistence::Persistent))
             .collect::<Vec<_>>();
         let deleted = if delete_stride == 0 {
             Vec::new()
@@ -91,7 +92,7 @@ fn stress_csv_session_registry_keeps_sorted_unique_ids_after_delete_and_create()
             system.delete_session(*session).unwrap();
         }
         let extra = (0..extra_sessions)
-            .map(|_| system.new_session())
+            .map(|_| system.new_session(claw_agent::SessionPersistence::Persistent))
             .collect::<Vec<_>>();
 
         let listed = system.list_sessions();
@@ -125,10 +126,10 @@ fn async_csv_control_storm_on_cloned_controls_finishes_and_accepts_next_submit()
         system
             .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
             .unwrap();
-        let session = system.new_session();
+        let session = system.new_session(claw_agent::SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
 
-        block_on(control.submit(format!("storm start {case}"))).unwrap();
+        block_on(control.submit(Message::text(format!("storm start {case}")))).unwrap();
         let handles = spawn_control_storm(&control, interrupts, cancels);
         for handle in handles {
             let result = handle.join().expect("control worker should not panic");
@@ -148,7 +149,7 @@ fn async_csv_control_storm_on_cloned_controls_finishes_and_accepts_next_submit()
         );
 
         if post_storm_submit {
-            block_on(control.submit(format!("after storm {case}"))).unwrap();
+            block_on(control.submit(Message::text(format!("after storm {case}")))).unwrap();
             let second_events = drain_until_turn_ended(&mut events);
             assert!(
                 output_fragments(&second_events)
@@ -270,7 +271,7 @@ fn run_disk_stress_case(
         install_stress_outputs(&[]);
         let rebuilt = build_disk_stress_system(&root);
         assert_eq!(rebuilt.list_sessions(), created, "case {case}");
-        let next = rebuilt.new_session();
+        let next = rebuilt.new_session(claw_agent::SessionPersistence::Persistent);
         assert!(
             next.0 > created.last().map_or(0, |id| id.0),
             "case {case}: rebuilt allocator reused ids"
@@ -299,7 +300,10 @@ where
         if reopen_each_turn {
             for turn in 0..turns_per_session {
                 let (control, mut events) = system.open_session(*session);
-                block_on(control.submit(format!("{case} session {session} turn {turn}"))).unwrap();
+                block_on(control.submit(Message::text(format!(
+                    "{case} session {session} turn {turn}"
+                ))))
+                .unwrap();
                 assert_turn_output(
                     case,
                     &mut events,
@@ -314,7 +318,10 @@ where
         } else {
             let (control, mut events) = system.open_session(*session);
             for turn in 0..turns_per_session {
-                block_on(control.submit(format!("{case} session {session} turn {turn}"))).unwrap();
+                block_on(control.submit(Message::text(format!(
+                    "{case} session {session} turn {turn}"
+                ))))
+                .unwrap();
                 assert_turn_output(
                     case,
                     &mut events,
@@ -341,7 +348,7 @@ trait DriveSystem {
 
 impl DriveSystem for MemStressSystem {
     fn new_session(&self) -> SessionId {
-        self.new_session()
+        self.new_session(claw_agent::SessionPersistence::Persistent)
     }
 
     fn open_session(&self, session: SessionId) -> (SessionControl, SessionEventStream) {
@@ -351,7 +358,7 @@ impl DriveSystem for MemStressSystem {
 
 impl DriveSystem for DiskStressSystem {
     fn new_session(&self) -> SessionId {
-        self.new_session()
+        self.new_session(claw_agent::SessionPersistence::Persistent)
     }
 
     fn open_session(&self, session: SessionId) -> (SessionControl, SessionEventStream) {
@@ -472,7 +479,7 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output { text } => Some(text.clone()),
+            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
             _ => None,
         })
         .collect()

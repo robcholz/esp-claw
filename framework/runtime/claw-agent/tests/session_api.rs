@@ -7,8 +7,8 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use claw_agent::{AgentError, AgentSystem, OpenSessionError, SessionControlError};
-use claw_agent::{SessionEvent, SessionEventStream, SessionId, TurnCause, TurnId};
+use claw_agent::{AgentError, AgentSystem, Message, OpenSessionError, SessionControlError};
+use claw_agent::{SessionEvent, SessionEventStream, SessionId, StreamPart, TurnId, TurnOrigin};
 use claw_interface::{
     BlockingHttpAdapter, Cancel, ClawHttp, HttpError, HttpJsonRequest, HttpResponseFuture,
     ImmediateTimer, MemFs, SharedScriptHttp, StdThread, TokioExecutor,
@@ -71,7 +71,7 @@ fn list_sessions_returns_session_ids() {
     let _script = serialize_script();
     let root = mem_root("agent-list-sessions");
     let system = build_mem_system(&root, Vec::new());
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
 
     assert_eq!(system.list_sessions(), vec![session]);
 }
@@ -81,17 +81,17 @@ fn session_streams_root_reply_as_output() {
     let _script = serialize_script();
     let root = mem_root("agent-stream-output");
     let system = build_mem_system(&root, vec![assistant_text("hello there")]);
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
 
-    block_on(control.submit("say hi")).unwrap();
+    block_on(control.submit(Message::text("say hi"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
     assert_eq!(
         events.first(),
         Some(&SessionEvent::TurnStarted {
             turn: TurnId(1),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         })
     );
     assert_eq!(
@@ -101,7 +101,7 @@ fn session_streams_root_reply_as_output() {
     let outputs: Vec<&str> = events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output { text } => Some(text.as_str()),
+            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.as_str()),
             _ => None,
         })
         .collect();
@@ -130,26 +130,26 @@ fn second_submit_returns_busy_until_current_turn_ends() {
         &root,
         vec![assistant_text("first"), assistant_text("second")],
     );
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(async {
-        control.submit("first").await.unwrap();
+        control.submit(Message::text("first")).await.unwrap();
         assert!(matches!(
-            control.submit("second").await,
+            control.submit(Message::text("second")).await,
             Err(SessionControlError::Busy(busy_session)) if busy_session == session
         ));
     });
     let first_events = drain_until_turn_ended(&mut events);
 
-    assert!(first_events
-        .iter()
-        .any(|event| matches!(event, SessionEvent::Output { text } if text == "first")));
-    block_on(control.submit("second")).unwrap();
+    assert!(first_events.iter().any(
+        |event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "first")
+    ));
+    block_on(control.submit(Message::text("second"))).unwrap();
     let second_events = drain_until_turn_ended(&mut events);
-    assert!(second_events
-        .iter()
-        .any(|event| matches!(event, SessionEvent::Output { text } if text == "second")));
+    assert!(second_events.iter().any(
+        |event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "second")
+    ));
 }
 
 #[test]
@@ -157,11 +157,11 @@ fn session_control_methods_are_idempotent() {
     let _script = serialize_script();
     let root = mem_root("agent-control-idempotent");
     let system = build_slow_system(&root, vec![assistant_text("cancelled")]);
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(async {
-        control.submit("cancel me").await.unwrap();
+        control.submit(Message::text("cancel me")).await.unwrap();
         control.interrupt().await.unwrap();
         control.interrupt().await.unwrap();
         control.cancel().await.unwrap();
@@ -173,7 +173,7 @@ fn session_control_methods_are_idempotent() {
         events.first(),
         Some(SessionEvent::TurnStarted {
             turn: TurnId(1),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         })
     ));
     assert_eq!(
@@ -187,11 +187,11 @@ fn close_session_cancels_active_work_and_closes_events() {
     let _script = serialize_script();
     let root = mem_root("agent-close-session");
     let system = build_slow_system(&root, vec![assistant_text("should not surface")]);
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(async {
-        control.submit("close me").await.unwrap();
+        control.submit(Message::text("close me")).await.unwrap();
         control.close_session().await.unwrap();
     });
     let events = drain_until_closed(&mut events);
@@ -200,12 +200,12 @@ fn close_session_cancels_active_work_and_closes_events() {
     assert!(
         !events
             .iter()
-            .any(|event| matches!(event, SessionEvent::Output { .. })),
+            .any(|event| matches!(event, SessionEvent::Output(StreamPart::Delta(_)))),
         "closed stream should be cancelled without output: {events:?}"
     );
     assert!(system.list_sessions().contains(&session));
     assert!(
-        block_on(control.submit("after close")).is_err(),
+        block_on(control.submit(Message::text("after close"))).is_err(),
         "closed control should reject new submits"
     );
 }
@@ -215,7 +215,7 @@ fn delete_session_removes_session_and_closes_open_stream() {
     let _script = serialize_script();
     let root = mem_root("agent-delete-session");
     let system = build_mem_system(&root, Vec::new());
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (_control, mut events) = system.open_session(session).unwrap();
 
     system.delete_session(session).unwrap();

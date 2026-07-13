@@ -8,7 +8,7 @@ use claw_interface::ClawFs;
 use claw_memory::{ProfileDocument, ProfileStore};
 use claw_tool::ToolGroup;
 
-use crate::memory::traits::{ContextAdapter, ContextAdapterInput};
+use crate::memory::traits::ContextAdapter;
 
 mod tools;
 
@@ -24,20 +24,19 @@ enum ProfileTools {
 }
 
 /// Pulls global profile documents into the current agent context.
-pub struct ProfileContextAdapter<F: ClawFs + 'static> {
+pub(crate) struct ProfileContextAdapter<F: ClawFs + 'static> {
     store: ProfileStore<F>,
     tools: ProfileTools,
 }
 
 impl<F: ClawFs + 'static> ProfileContextAdapter<F> {
     /// Build an adapter over `store`.
-    pub fn new(store: ProfileStore<F>, is_root: bool) -> Self {
-        // Attach editable global profile context to every agent. Only a root agent
-        // gets the mutation tools; subagents read profile through context but do
-        // not write it directly.
+    pub(crate) fn new(store: ProfileStore<F>, writable: bool) -> Self {
+        // Every agent receives profile context. Its owner explicitly decides
+        // whether mutation tools are part of this agent's environment.
         Self {
             store,
-            tools: if is_root {
+            tools: if writable {
                 ProfileTools::Writable
             } else {
                 ProfileTools::Disabled
@@ -70,7 +69,7 @@ impl<F: ClawFs + 'static> ProfileContextAdapter<F> {
 }
 
 impl<F: ClawFs + 'static> ContextAdapter for ProfileContextAdapter<F> {
-    fn contribute(&mut self, _input: ContextAdapterInput<'_>, output: &mut ContextSink<'_>) {
+    fn contribute(&mut self, output: &mut ContextSink<'_>) {
         for document in ProfileDocument::all() {
             self.contribute_document(document, output);
         }

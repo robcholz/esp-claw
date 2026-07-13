@@ -4,6 +4,7 @@ mod support;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use claw_agent::Message;
 use claw_log::{FlatTreeSubscriber, TraceSink};
 use futures_lite::future::block_on;
 use tracing::Level;
@@ -46,17 +47,17 @@ fn iteration_preparation_traces_auxiliary_llm_work_without_payloads() {
     // extraction, compaction, and the user-facing iteration.
     let replies = vec![assistant_text(MODEL_PAYLOAD_SECRET); 16];
     let system = build_mem_system(&root, replies);
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
 
     // Two committed turns are needed for compaction: the first becomes the aged
     // prefix and the second alone exceeds the configured verbatim-tail budget.
     let oversized_input = USER_PAYLOAD_SECRET.repeat(1_024);
     for input in [oversized_input.clone(), oversized_input] {
-        block_on(control.submit(input)).unwrap();
+        block_on(control.submit(Message::text(input))).unwrap();
         let _ = drain_until_turn_ended(&mut events);
     }
-    block_on(control.submit("trigger the next context preparation")).unwrap();
+    block_on(control.submit(Message::text("trigger the next context preparation"))).unwrap();
     let _ = drain_until_turn_ended(&mut events);
 
     // Join the worker before inspecting the complete trace so every selected

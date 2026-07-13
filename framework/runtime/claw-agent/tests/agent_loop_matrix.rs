@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use claw_agent::{AgentSystem, IterationId, SessionEvent, TurnCause, TurnId};
+use claw_agent::{
+    AgentSystem, IterationId, Message, ReasoningEffort, SessionEvent, StreamPart, ToolCall, TurnId,
+    TurnOrigin,
+};
 #[cfg(feature = "cache_profile")]
 use claw_api::ApiUsage;
 use claw_interface::{
@@ -32,6 +35,66 @@ static AGENT_REQUEST_BODIES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static TOOL_INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
+fn session_events_close_each_content_stream_explicitly() {
+    let _lock = AGENT_LOOP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let arguments = r#"{"value":"boundary"}"#;
+    install_agent_replies(vec![
+        assistant_tool_call("matrix_echo", arguments, Some("thinking")),
+        assistant_text("finished"),
+    ]);
+
+    let root = mem_root("agent-loop-stream-parts");
+    let system = build_matrix_system(&root);
+    apply_registry_ops(&system, "register|start", MatrixToolBehavior::Echo);
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
+    let (control, mut events) = system.open_session(session).unwrap();
+
+    block_on(control.submit(Message::text("exercise stream boundaries"))).unwrap();
+    let protocol = drain_until_turn_ended(&mut events)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                SessionEvent::IterationStarted { .. }
+                    | SessionEvent::Reasoning(_)
+                    | SessionEvent::Output(_)
+                    | SessionEvent::ToolCalls(_)
+                    | SessionEvent::IterationEnded
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        protocol,
+        vec![
+            SessionEvent::IterationStarted {
+                iteration: IterationId(0),
+            },
+            SessionEvent::Reasoning(StreamPart::Delta("thinking".to_string())),
+            SessionEvent::Reasoning(StreamPart::End),
+            SessionEvent::Output(StreamPart::End),
+            SessionEvent::ToolCalls(StreamPart::Delta(ToolCall {
+                id: "call_matrix_1".to_string(),
+                name: "matrix_echo".to_string(),
+                arguments_json: arguments.to_string(),
+            })),
+            SessionEvent::ToolCalls(StreamPart::End),
+            SessionEvent::IterationEnded,
+            SessionEvent::IterationStarted {
+                iteration: IterationId(1),
+            },
+            SessionEvent::Reasoning(StreamPart::End),
+            SessionEvent::Output(StreamPart::Delta("finished".to_string())),
+            SessionEvent::Output(StreamPart::End),
+            SessionEvent::ToolCalls(StreamPart::End),
+            SessionEvent::IterationEnded,
+        ]
+    );
+}
+
+#[test]
 fn agent_loop_csv_tool_matrix_runs_tools_and_feeds_results_to_next_iteration() {
     let _lock = AGENT_LOOP_LOCK
         .lock()
@@ -53,10 +116,10 @@ fn agent_loop_csv_tool_matrix_runs_tools_and_feeds_results_to_next_iteration() {
             field(&row, "registry_ops"),
             parse_tool_behavior(field(&row, "tool_behavior")),
         );
-        let session = system.new_session();
+        let session = system.new_session(claw_agent::SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
 
-        block_on(control.submit(format!("run tool matrix {case}"))).unwrap();
+        block_on(control.submit(Message::text(format!("run tool matrix {case}")))).unwrap();
         let events = drain_until_turn_ended(&mut events);
 
         assert_turn_bracket(&events, case);
@@ -119,10 +182,10 @@ fn agent_loop_csv_llm_response_matrix_reports_errors_and_bounds_reasoning() {
 
         let root = mem_root("agent-loop-llm");
         let system = build_matrix_system(&root);
-        let session = system.new_session();
+        let session = system.new_session(claw_agent::SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
 
-        block_on(control.submit(format!("run llm response matrix {case}"))).unwrap();
+        block_on(control.submit(Message::text(format!("run llm response matrix {case}")))).unwrap();
         let events = drain_until_turn_ended(&mut events);
 
         assert_turn_bracket(&events, case);
@@ -140,6 +203,34 @@ fn agent_loop_csv_llm_response_matrix_reports_errors_and_bounds_reasoning() {
             case,
         );
     }
+}
+
+#[test]
+fn reasoning_effort_replaces_the_root_system_prompt_block_on_the_next_turn() {
+    let _lock = AGENT_LOOP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    install_agent_replies(vec![assistant_text("medium"), assistant_text("high")]);
+
+    let root = mem_root("agent-loop-reasoning-effort");
+    let system = build_matrix_system(&root);
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
+    let (control, mut events) = system.open_session(session).unwrap();
+
+    block_on(control.submit(Message::text("first turn"))).unwrap();
+    let _ = drain_until_turn_ended(&mut events);
+    block_on(control.set_reasoning_effort(ReasoningEffort::High)).unwrap();
+    block_on(control.submit(Message::text("second turn"))).unwrap();
+    let _ = drain_until_turn_ended(&mut events);
+
+    let bodies = agent_request_bodies().clone();
+    assert_eq!(bodies.len(), 2);
+    let first_system = system_prompt(&bodies[0]);
+    let second_system = system_prompt(&bodies[1]);
+    assert!(first_system.contains("# Reasoning effort: medium"));
+    assert!(!first_system.contains("# Reasoning effort: high"));
+    assert!(second_system.contains("# Reasoning effort: high"));
+    assert!(!second_system.contains("# Reasoning effort: medium"));
 }
 
 #[cfg(feature = "cache_profile")]
@@ -160,9 +251,9 @@ fn agent_loop_emits_provider_usage_for_cli_consumers() {
 
     let root = mem_root("agent-loop-usage");
     let system = build_matrix_system(&root);
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
-    block_on(control.submit("report usage".to_string())).unwrap();
+    block_on(control.submit(Message::text("report usage"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
     assert!(events.contains(&SessionEvent::Usage {
@@ -341,6 +432,17 @@ fn is_agent_iteration_request(body: &str) -> bool {
     value.get("tools").is_some() && value.get("response_format").is_none()
 }
 
+fn system_prompt(body: &str) -> String {
+    let value: Value = serde_json::from_str(body).unwrap();
+    value["messages"]
+        .as_array()
+        .and_then(|messages| messages.first())
+        .filter(|message| message["role"] == "system")
+        .and_then(|message| message["content"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("agent request has no system prompt: {body}"))
+}
+
 fn assert_agent_request_offered_expected_tool(body: &str, operations: &str, case: &str) {
     let value: Value = serde_json::from_str(body).unwrap();
     let offered_tool_names = value["tools"]
@@ -486,7 +588,7 @@ fn assert_turn_bracket(events: &[SessionEvent], case: &str) {
         events.first(),
         Some(&SessionEvent::TurnStarted {
             turn: TurnId(1),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         }),
         "case {case}"
     );
@@ -511,7 +613,7 @@ fn reasoning_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Reasoning { text } => Some(text.clone()),
+            SessionEvent::Reasoning(StreamPart::Delta(text)) => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -521,7 +623,7 @@ fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::ToolCall { name } => Some(name.clone()),
+            SessionEvent::ToolCalls(StreamPart::Delta(call)) => Some(call.name.clone()),
             _ => None,
         })
         .collect()
@@ -531,7 +633,7 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output { text } => Some(text.clone()),
+            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
             _ => None,
         })
         .collect()

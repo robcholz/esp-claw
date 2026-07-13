@@ -8,7 +8,8 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 
 use claw_agent::{
-    AgentError, AgentSystem, OpenSessionError, SessionEvent, SessionId, TurnCause, TurnId,
+    AgentError, AgentSystem, Message, OpenSessionError, SessionEvent, SessionId,
+    SessionPersistence, StreamPart, TurnId, TurnOrigin,
 };
 use claw_checkpoint::{
     BatchId, BatchWrite, ChangePatternHint, Checkpoint, CheckpointStorage, CheckpointWrite,
@@ -73,7 +74,7 @@ fn sessions_restore_from_checkpoint_after_rebuild() {
 
     let first = {
         let system = build_mem_system(&root, Vec::new());
-        let session = system.new_session();
+        let session = system.new_session(SessionPersistence::Persistent);
         assert_eq!(system.list_sessions(), vec![session]);
         assert!(MemFs::exists(&format!("{root}/checkpoint/manifest.json")));
         session
@@ -81,9 +82,64 @@ fn sessions_restore_from_checkpoint_after_rebuild() {
 
     let system = build_mem_system(&root, Vec::new());
     assert_eq!(system.list_sessions(), vec![first]);
-    let second = system.new_session();
+    let second = system.new_session(SessionPersistence::Persistent);
     assert_eq!(second.0, first.0.saturating_add(1));
     assert_eq!(system.list_sessions(), vec![first, second]);
+}
+
+#[test]
+fn ephemeral_session_keeps_only_process_local_history() {
+    let _lock = RECORDING_HTTP_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = TempDir::new("claw-agent-ephemeral-session").unwrap();
+    let root = root.path().to_string_lossy().into_owned();
+
+    let ephemeral = {
+        install_recording_replies(vec![
+            assistant_text("first volatile reply"),
+            assistant_text("second volatile reply"),
+        ]);
+        let system = build_recording_disk_system(&root);
+        let session = system.new_session(SessionPersistence::Ephemeral);
+        assert_eq!(system.list_sessions(), vec![session]);
+
+        let (control, mut events) = system.open_session(session).unwrap();
+        block_on(control.submit(Message::text("first volatile user"))).unwrap();
+        let _ = drain_until_turn_ended(&mut events);
+        block_on(control.submit(Message::text("second volatile user"))).unwrap();
+        let _ = drain_until_turn_ended(&mut events);
+
+        let requests = recording_requests().clone();
+        assert_eq!(requests.len(), 2);
+        assert_contains(&requests[1], "first volatile user");
+        assert_contains(&requests[1], "first volatile reply");
+        assert_contains(&requests[1], "second volatile user");
+        assert!(!DiskFs::exists(&format!(
+            "{root}/transcript/{}.jsonl",
+            session.0
+        )));
+        assert!(!DiskFs::exists(&format!(
+            "{root}/transcript/{}.json",
+            session.0
+        )));
+        assert!(!DiskFs::exists(&format!("{root}/checkpoint/manifest.json")));
+        session
+    };
+
+    let system = build_recording_disk_system(&root);
+    assert_eq!(system.list_sessions(), Vec::<SessionId>::new());
+    assert!(matches!(
+        system.open_session(ephemeral),
+        Err(AgentError::OpenSession(
+            OpenSessionError::SessionNotFound(missing)
+        )) if missing == ephemeral
+    ));
+    assert_eq!(
+        system.new_session(SessionPersistence::Persistent),
+        ephemeral,
+        "an ephemeral-only allocation must not advance the durable id"
+    );
 }
 
 #[test]
@@ -188,7 +244,7 @@ fn tool_registry_keeps_only_two_checkpoints_across_fifty_four_registrations() {
 }
 
 #[test]
-fn session_drive_turn_counter_restores_from_disk_checkpoint() {
+fn session_turn_counter_restores_from_disk_checkpoint() {
     let _script = serialize_script();
     let root = TempDir::new("claw-agent-session-drive").unwrap();
     let root = root.path().to_string_lossy().into_owned();
@@ -196,15 +252,21 @@ fn session_drive_turn_counter_restores_from_disk_checkpoint() {
 
     let session = {
         let system = build_disk_system(&root, vec![assistant_text("first")]);
-        let session = system.new_session();
+        let session = system.new_session(SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
-        block_on(control.submit("one")).unwrap();
+        block_on(control.submit(Message::text("one"))).unwrap();
         let events = drain_until_turn_ended(&mut events);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Error { .. })),
+            "turn emitted an error: {events:?}"
+        );
         assert_eq!(
             events.first(),
             Some(&SessionEvent::TurnStarted {
                 turn: TurnId(1),
-                cause: TurnCause::UserSubmit,
+                origin: TurnOrigin::User,
             })
         );
         assert!(DiskFs::exists(&checkpoint_manifest));
@@ -217,12 +279,12 @@ fn session_drive_turn_counter_restores_from_disk_checkpoint() {
         let instance = runtime
             .parts
             .iter()
-            .find(|part| part.name == "orchestrator-instance")
-            .expect("orchestrator instance checkpoint exists");
+            .find(|part| part.name == "multiagent-runtime")
+            .expect("multiagent runtime checkpoint exists");
         let instance_json: Value = serde_json::from_slice(instance.state.bytes.as_ref()).unwrap();
-        assert!(!instance_json["agent_parts"]
+        assert!(!instance_json["agent_slots"]
             .as_array()
-            .expect("agent_parts is an array")
+            .expect("agent_slots is an array")
             .is_empty());
         session
     };
@@ -230,13 +292,13 @@ fn session_drive_turn_counter_restores_from_disk_checkpoint() {
     let system = build_disk_system(&root, vec![assistant_text("second")]);
     assert_eq!(system.list_sessions(), vec![session]);
     let (control, mut events) = system.open_session(session).unwrap();
-    block_on(control.submit("two")).unwrap();
+    block_on(control.submit(Message::text("two"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
     assert_eq!(
         events.first(),
         Some(&SessionEvent::TurnStarted {
             turn: TurnId(2),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         })
     );
 }
@@ -252,13 +314,13 @@ fn session_transcript_history_survives_disk_rebuild_and_reenters_llm_context() {
     let session = {
         install_recording_replies(vec![assistant_text("first persisted reply")]);
         let system = build_recording_disk_system(&root);
-        let session = system.new_session();
+        let session = system.new_session(SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
-        block_on(control.submit("first persisted user")).unwrap();
+        block_on(control.submit(Message::text("first persisted user"))).unwrap();
         let events = drain_until_turn_ended(&mut events);
         assert!(events
             .iter()
-            .any(|event| matches!(event, SessionEvent::Output { text } if text == "first persisted reply")));
+            .any(|event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "first persisted reply")));
         assert_disk_file_contains(&root, "transcript/1.jsonl", "first persisted user");
         assert_disk_file_contains(&root, "transcript/1.jsonl", "first persisted reply");
         session
@@ -268,19 +330,19 @@ fn session_transcript_history_survives_disk_rebuild_and_reenters_llm_context() {
     let system = build_recording_disk_system(&root);
     assert_eq!(system.list_sessions(), vec![session]);
     let (control, mut events) = system.open_session(session).unwrap();
-    block_on(control.submit("second user")).unwrap();
+    block_on(control.submit(Message::text("second user"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
     assert_eq!(
         events.first(),
         Some(&SessionEvent::TurnStarted {
             turn: TurnId(2),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         })
     );
     assert!(events
         .iter()
-        .any(|event| matches!(event, SessionEvent::Output { text } if text == "second reply")));
+        .any(|event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "second reply")));
 
     let requests = recording_requests().clone();
     assert_eq!(requests.len(), 1, "expected one visible root LLM request");
@@ -303,12 +365,12 @@ fn corrupt_transcript_index_rebuilds_from_data_log_after_disk_rebuild() {
     let session = {
         install_recording_replies(vec![assistant_text("reply before index corruption")]);
         let system = build_recording_disk_system(&root);
-        let session = system.new_session();
+        let session = system.new_session(SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
-        block_on(control.submit("user before index corruption")).unwrap();
+        block_on(control.submit(Message::text("user before index corruption"))).unwrap();
         let events = drain_until_turn_ended(&mut events);
         assert!(events.iter().any(
-            |event| matches!(event, SessionEvent::Output { text } if text == "reply before index corruption")
+            |event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "reply before index corruption")
         ));
         assert_disk_json_parses(&root, "transcript/1.json");
         DiskFs::write_atomic(&index_path, b"{not valid json").unwrap();
@@ -319,19 +381,19 @@ fn corrupt_transcript_index_rebuilds_from_data_log_after_disk_rebuild() {
     let system = build_recording_disk_system(&root);
     assert_eq!(system.list_sessions(), vec![session]);
     let (control, mut events) = system.open_session(session).unwrap();
-    block_on(control.submit("user after index corruption")).unwrap();
+    block_on(control.submit(Message::text("user after index corruption"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
     assert_eq!(
         events.first(),
         Some(&SessionEvent::TurnStarted {
             turn: TurnId(2),
-            cause: TurnCause::UserSubmit,
+            origin: TurnOrigin::User,
         })
     );
     assert!(events
         .iter()
-        .any(|event| matches!(event, SessionEvent::Output { text } if text == "reply after index rebuild")));
+        .any(|event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "reply after index rebuild")));
 
     let requests = recording_requests().clone();
     assert_eq!(requests.len(), 1, "expected one visible root LLM request");
@@ -349,13 +411,13 @@ fn deleted_session_does_not_reappear_after_disk_rebuild() {
 
     let deleted = {
         let system = build_disk_system(&root, vec![assistant_text("before delete")]);
-        let session = system.new_session();
+        let session = system.new_session(SessionPersistence::Persistent);
         {
             let (control, mut events) = system.open_session(session).unwrap();
-            block_on(control.submit("persist before delete")).unwrap();
+            block_on(control.submit(Message::text("persist before delete"))).unwrap();
             let events = drain_until_turn_ended(&mut events);
             assert!(events.iter().any(
-                |event| matches!(event, SessionEvent::Output { text } if text == "before delete")
+                |event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "before delete")
             ));
         }
         system.delete_session(session).unwrap();
@@ -372,40 +434,28 @@ fn deleted_session_does_not_reappear_after_disk_rebuild() {
     let system = build_disk_system(&root, Vec::new());
     assert_eq!(system.list_sessions(), Vec::<SessionId>::new());
     assert_session_missing(&system, deleted);
-    let next = system.new_session();
+    let next = system.new_session(SessionPersistence::Persistent);
     assert_eq!(next.0, deleted.0.saturating_add(1));
     assert_eq!(system.list_sessions(), vec![next]);
 }
 
 #[test]
-fn pending_input_checkpoint_replays_after_disk_rebuild() {
+fn legacy_session_drive_part_is_not_accepted_as_session_state() {
     let _script = serialize_script();
     let root = TempDir::new("claw-agent-pending-input-checkpoint").unwrap();
     let root = root.path().to_string_lossy().into_owned();
     let session = SessionId(1);
 
-    write_pending_session_checkpoint(&root, session, "recover me");
-    assert_eq!(
-        session_drive_pending_text::<DiskFs>(&root, session),
-        Some("recover me".to_string())
-    );
+    write_old_session_drive_checkpoint(&root, session, "obsolete");
 
-    let system = build_disk_system(&root, vec![assistant_text("recovered")]);
-    assert_eq!(system.list_sessions(), vec![session]);
-    let (_control, mut events) = system.open_session(session).unwrap();
-    let events = drain_until_turn_ended(&mut events);
-    assert_eq!(
-        events.first(),
-        Some(&SessionEvent::TurnStarted {
-            turn: TurnId(1),
-            cause: TurnCause::UserSubmit,
-        })
+    let error = match DiskAgentSystem::new::<StdThread, TokioExecutor>(persistence(&root)) {
+        Ok(_) => panic!("old session-drive layout must reject startup"),
+        Err(error) => error.to_string(),
+    };
+    assert_contains(
+        &error,
+        "checkpoint is missing part session-state in batch session-runtime",
     );
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, SessionEvent::Output { text } if text == "recovered")));
-    assert_eq!(session_drive_pending_text::<DiskFs>(&root, session), None);
-    assert_disk_file_contains(&root, "transcript/1.jsonl", "recover me");
 }
 
 struct CheckpointEchoTool;
@@ -538,7 +588,7 @@ fn tool_count(checkpoint: &Checkpoint) -> usize {
     value["tools"].as_object().unwrap().len()
 }
 
-fn write_pending_session_checkpoint(root: &str, session: SessionId, text: &str) {
+fn write_old_session_drive_checkpoint(root: &str, session: SessionId, text: &str) {
     let mut storage = FsCheckpointStorage::<DiskFs>::new(format!("{root}/checkpoint"));
     let step = storage.next_step().unwrap();
     storage
@@ -602,17 +652,6 @@ fn tool_registry_state<F: ClawFs>(root: &str) -> Option<Value> {
         .find(|batch| batch.name == "tool-registry")
         .and_then(|batch| batch.parts.iter().find(|part| part.name == "tool-registry"))?;
     serde_json::from_slice(part.state.bytes.as_ref()).ok()
-}
-
-fn session_drive_pending_text<F: ClawFs>(root: &str, session: SessionId) -> Option<String> {
-    let checkpoint = latest_checkpoint::<F>(&format!("{root}/checkpoint"));
-    let part = checkpoint
-        .batches
-        .iter()
-        .find(|batch| batch.name == "session-runtime" && batch.id.0 == session.0)
-        .and_then(|batch| batch.parts.iter().find(|part| part.name == "session-drive"))?;
-    let state: Value = serde_json::from_slice(part.state.bytes.as_ref()).ok()?;
-    state["pending_input"]["text"].as_str().map(str::to_string)
 }
 
 fn recording_replies() -> MutexGuard<'static, VecDeque<String>> {

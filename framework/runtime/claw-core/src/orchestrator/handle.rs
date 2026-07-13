@@ -4,10 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_channel::Sender;
 use claw_api::{ClawApiConfig, InitError};
-use claw_checkpoint::{
-    CheckpointCoordinatorInitError, CheckpointStorage, FsCheckpointStorage,
-    SharedCheckpointCoordinator,
-};
+use claw_checkpoint::{FsCheckpointStorage, SharedCheckpointCoordinator};
 use claw_interface::http::StreamingHttp;
 use claw_interface::{
     ClawExecutor, ClawFs, ClawHttp, ClawThread, ClawTimer, CoreAffinity, Priority, WorkerHandle,
@@ -15,18 +12,17 @@ use claw_interface::{
 use claw_tool::ToolRegistry;
 
 use crate::config::{ApiUsage, ClawApiManager};
-use crate::event::EventSink;
-use crate::session::{SessionId, SessionStore};
+use crate::protocol::EventSink;
+use crate::protocol::{SessionId, SessionPersistence};
+use crate::session::{
+    OpenSessionError, SessionControl, SessionControlError, SessionEventStream, SessionStore,
+};
 
 use super::checkpoint::{
     checkpoint_session_registry, load_session_store_state, SessionRegistryCheckpointError,
 };
 use super::engine::{run_engine, Command};
-use super::{
-    OpenSessionError, OrchestratorBuildError, SessionControl, SessionControlError,
-    SessionEventStream, CHECKPOINT_DIR, CHECKPOINT_HISTORY, CHECKPOINT_INTERVAL,
-    ENGINE_WORKER_STACK_SIZE,
-};
+use super::{OrchestratorBuildError, CHECKPOINT_DIR, ENGINE_WORKER_STACK_SIZE};
 
 type CheckpointSessions = dyn Fn(&SessionStore, Option<SessionId>) -> Result<(), SessionRegistryCheckpointError>
     + Send
@@ -48,49 +44,6 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
-    /// Build an orchestrator: spawn the drive worker, construct the engine
-    /// inside it, and wait for it to report readiness.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OrchestratorBuildError`] when the worker cannot be spawned or the
-    /// engine cannot be assembled inside it.
-    pub fn new<Filesystem, Http, Timer, Thread, Executor>(
-        tools: Arc<ToolRegistry>,
-        persistence_dir: String,
-        skill_roots: Vec<String>,
-    ) -> Result<Self, OrchestratorBuildError>
-    where
-        Filesystem: ClawFs + 'static,
-        Http: ClawHttp + StreamingHttp + Default + 'static,
-        Timer: ClawTimer + Default + 'static,
-        Thread: ClawThread,
-        Executor: ClawExecutor + 'static,
-    {
-        let persistence_root = persistence_dir.trim_end_matches('/');
-        let checkpoint_dir = format!("{persistence_root}/{CHECKPOINT_DIR}");
-        let checkpoints = SharedCheckpointCoordinator::new(
-            FsCheckpointStorage::<Filesystem>::new(checkpoint_dir),
-            CHECKPOINT_INTERVAL,
-            CHECKPOINT_HISTORY,
-        )
-        .map_err(|error| match error {
-            CheckpointCoordinatorInitError::Storage(source) => {
-                OrchestratorBuildError::CheckpointStorage(source)
-            }
-            CheckpointCoordinatorInitError::InvalidCheckpointInterval
-            | CheckpointCoordinatorInitError::InvalidHistoryCheckpoints => {
-                unreachable!("fixed checkpoint coordinator policy is valid")
-            }
-        })?;
-        Self::new_with_checkpoint_coordinator::<Filesystem, Http, Timer, Thread, Executor>(
-            tools,
-            checkpoints,
-            persistence_dir,
-            skill_roots,
-        )
-    }
-
     #[doc(hidden)]
     pub fn new_with_checkpoint_coordinator<Filesystem, Http, Timer, Thread, Executor>(
         tools: Arc<ToolRegistry>,
@@ -233,10 +186,10 @@ impl Orchestrator {
                 OpenSessionError::WorkerStopped
             })?;
         match ack_rx.recv_blocking() {
-            Ok(Ok(())) => {
+            Ok(Ok(endpoint)) => {
                 tracing::info!(name: "opened", "");
                 Ok((
-                    SessionControl::new(session_id, self.command_tx.clone()),
+                    SessionControl::new(endpoint),
                     SessionEventStream::new(receiver),
                 ))
             }
@@ -262,28 +215,28 @@ impl Orchestrator {
     }
 
     /// Create a fresh isolated conversation session.
-    pub fn session_create(&self) -> SessionId {
+    pub fn session_create(&self, persistence: SessionPersistence) -> SessionId {
         let span = tracing::info_span!("session.create");
         let _enter = span.enter();
-        let session = self.sessions.create();
-        if let Err(error) = (self.checkpoint_sessions)(&self.sessions, None) {
-            tracing::error!(name: "checkpoint_failed", target = "session_registry", error = %error);
+        let session = self.sessions.create(persistence);
+        if persistence == SessionPersistence::Persistent {
+            if let Err(error) = (self.checkpoint_sessions)(&self.sessions, None) {
+                tracing::error!(name: "checkpoint_failed", target = "session_registry", error = %error);
+            }
         }
-        tracing::info!(name: "created", session = %session);
+        tracing::info!(name: "created", session = %session, persistence = ?persistence);
         session
     }
 
     /// The live conversation sessions, sorted by id.
     pub fn session_list(&self) -> Vec<SessionId> {
-        let mut sessions = self.sessions.list();
-        sessions.sort_by_key(|id| id.0);
-        sessions
+        self.sessions.list()
     }
 
     /// Delete a live session id and remove any associated runtime state.
     ///
     /// If the session has an open event stream, the stream receives
-    /// [`crate::event::SessionEvent::Closed`] before it terminates.
+    /// [`crate::protocol::SessionEvent::Closed`] before it terminates.
     ///
     /// # Errors
     ///
@@ -293,10 +246,10 @@ impl Orchestrator {
     pub fn session_delete(&self, session_id: SessionId) -> Result<(), SessionControlError> {
         let span = tracing::info_span!("session.delete", run.session = %session_id);
         let _enter = span.enter();
-        if !self.sessions.contains(session_id) {
+        let Some(persistence) = self.sessions.persistence(session_id) else {
             tracing::warn!(name: "delete_rejected", reason = "session_closed");
             return Err(SessionControlError::SessionClosed(session_id));
-        }
+        };
         let (ack_tx, ack_rx) = async_channel::bounded(1);
         self.command_tx
             .try_send(Command::DeleteSession {
@@ -309,12 +262,15 @@ impl Orchestrator {
             })?;
         match ack_rx.recv_blocking() {
             Ok(Ok(())) => {
-                if let Err(error) = (self.checkpoint_sessions)(&self.sessions, Some(session_id)) {
-                    tracing::error!(
-                        name: "checkpoint_failed",
-                        target = "session_registry",
-                        error = %error
-                    );
+                if persistence == SessionPersistence::Persistent {
+                    if let Err(error) = (self.checkpoint_sessions)(&self.sessions, Some(session_id))
+                    {
+                        tracing::error!(
+                            name: "checkpoint_failed",
+                            target = "session_registry",
+                            error = %error
+                        );
+                    }
                 }
                 Ok(())
             }
@@ -328,6 +284,9 @@ impl Orchestrator {
                     }
                     SessionControlError::WorkerStopped => {
                         tracing::error!(name: "delete_rejected", reason = "worker_stopped");
+                    }
+                    SessionControlError::ClosePersistence => {
+                        tracing::error!(name: "delete_rejected", reason = "persistence");
                     }
                 }
                 Err(error)

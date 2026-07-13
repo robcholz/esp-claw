@@ -1,53 +1,123 @@
-//! [`LongTermMemoryContextAdapter`] — the [`ContextAdapter`] that fronts the
-//! dual-tier long-term store, owning extraction scheduling, context contribution,
-//! and the memory tools.
+//! Long-term-memory extraction, context projection, and model-callable tools.
 //!
-//! It holds two [`LongTermMemory`] stores — a **global** one shared across every
-//! agent and an **agent** one private to this agent — and presents them to the
-//! model as a *single* memory: the tools take no tier parameter, recall/list
-//! merge both stores, and stores route through the [`TierClassifier`]. The model
-//! therefore never has to reason about where a fact lives; it just remembers and
-//! recalls.
-//!
-//! The id prefix a store mints (`g-` global, `a-` agent) is the routing key for
-//! id-addressed operations (`update`/`forget`): the prefix is opaque to the
-//! model but lets the adapter send an edit back to the store that owns the item.
+//! Global and per-agent stores appear as one catalog; id prefixes route writes
+//! back to the owning store.
 
 use std::sync::Arc;
 
+use claw_context::{Block, BlockKind, ContextSink};
 use claw_interface::ClawFs;
+use claw_memory::LongTermMemory;
+use claw_tool::ToolGroup;
 
-mod adapter;
-mod async_llm;
-mod catalog;
+use crate::memory::traits::{ContextAdapter, ContextAdapterFuture, History};
+
 mod extraction;
 mod extraction_flow;
-mod llm_compactor;
 mod llm_extractor;
 mod stores;
 mod tier;
 mod tools;
 
-pub use extraction::{ExtractionInput, Extractor, MemoryOp, MemorySnapshot};
-pub use llm_compactor::LlmCompactor;
-pub use llm_extractor::LlmExtractor;
-pub use stores::{agent_store, global_store};
-pub use tier::{MemoryTier, RuleBasedTierClassifier, TierClassifier};
-
-use self::catalog::CatalogCache;
 use self::stores::MemoryStores;
+use self::tools::memory_tools;
+pub(crate) use extraction::Extractor;
+use extraction::{ExtractionInput, MemoryOp, MemorySnapshot};
+pub(crate) use llm_extractor::LlmExtractor;
+pub(crate) use stores::{agent_store, global_store};
+use tier::MemoryTier;
+
+/// The adapter's rendered-catalog cache, keyed on each store's change version.
+#[derive(Default)]
+struct CatalogCache {
+    global_version: u64,
+    agent_version: u64,
+    global_block: String,
+    agent_block: String,
+    /// `false` until the first render populates the blocks (version 0 is a real
+    /// state, an empty store, so a flag distinguishes "never rendered").
+    primed: bool,
+}
 
 /// A [`ContextAdapter`] over a dual-tier long-term store. See the module docs.
-pub struct LongTermMemoryContextAdapter<F: ClawFs + 'static> {
+pub(crate) struct LongTermMemoryContextAdapter<F: ClawFs + 'static> {
     stores: MemoryStores<F>,
     extractor: Arc<dyn Extractor>,
-    /// Cached rendered catalog blocks, rebuilt by [`refresh`](Self::refresh) only
-    /// when a store's version advances — so an unchanged store re-lends its blocks
-    /// with no work. Plain fields: the agent calls `refresh` under `&mut self`, so
-    /// no interior lock is needed.
+    /// Rebuilt only when a store version advances.
     catalog: CatalogCache,
-    /// Highest transcript [`History::version`] already handed to extraction.
-    /// Refresh extracts only when the transcript has advanced past this, so an
-    /// unchanged conversation costs nothing.
+    /// Highest transcript version already handed to extraction.
     extract_cursor: u64,
+}
+
+impl<F: ClawFs + 'static> LongTermMemoryContextAdapter<F> {
+    /// Build an adapter over the two stores and an `extractor`.
+    pub(crate) fn new(
+        agent: LongTermMemory<F>,
+        global: LongTermMemory<F>,
+        extractor: Arc<dyn Extractor>,
+    ) -> Self {
+        Self {
+            stores: MemoryStores { global, agent },
+            extractor,
+            catalog: CatalogCache::default(),
+            extract_cursor: 0,
+        }
+    }
+
+    fn refresh_catalog(&mut self) {
+        let global_version = self.stores.global.version();
+        let agent_version = self.stores.agent.version();
+        // Rebuild a block's text only when its store changed (or on first refresh).
+        if !self.catalog.primed || self.catalog.global_version != global_version {
+            self.catalog.global_block = render_catalog(
+                "Shared long-term memory topics",
+                &self.stores.global.catalog(),
+            );
+            self.catalog.global_version = global_version;
+        }
+        if !self.catalog.primed || self.catalog.agent_version != agent_version {
+            self.catalog.agent_block =
+                render_catalog("Your long-term memory topics", &self.stores.agent.catalog());
+            self.catalog.agent_version = agent_version;
+        }
+        self.catalog.primed = true;
+    }
+}
+
+impl<F: ClawFs + 'static> ContextAdapter for LongTermMemoryContextAdapter<F> {
+    fn prepare<'a>(&'a mut self, history: &'a dyn History) -> ContextAdapterFuture<'a> {
+        Box::pin(async move {
+            // Pull, not push: reading the transcript here is where this adapter
+            // decides whether new conversation warrants extraction.
+            self.maybe_schedule_extraction(history).await;
+            self.refresh_catalog();
+        })
+    }
+
+    fn contribute(&mut self, output: &mut ContextSink<'_>) {
+        // Borrow the cached strings into the blocks; `Context::with` copies them
+        // only on a real change, so an unchanged catalog allocates nothing here.
+        output.block(Block::new(
+            BlockKind::GlobalMemory,
+            self.catalog.global_block.as_str(),
+        ));
+        output.block(Block::new(
+            BlockKind::AgentMemory,
+            self.catalog.agent_block.as_str(),
+        ));
+    }
+
+    fn tools(&self) -> Option<ToolGroup> {
+        Some(memory_tools(self.stores.clone()))
+    }
+}
+
+/// Render a label catalog as a single durable-context line, or empty when there
+/// are no labels (the context then drops the block).
+fn render_catalog(header: &str, labels: &[String]) -> String {
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!("{header}: {}", labels.join(", "))
+    }
 }

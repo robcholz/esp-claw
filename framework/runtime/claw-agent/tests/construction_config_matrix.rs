@@ -5,7 +5,7 @@ use support::Sse;
 
 use std::collections::BTreeMap;
 
-use claw_agent::{AgentPersistenceConfig, AgentSystem, SessionEvent};
+use claw_agent::{AgentPersistenceConfig, AgentSystem, Message, SessionEvent, StreamPart};
 use claw_api::{BackendKind, ClawApiConfig};
 use claw_interface::{
     Cancel, ClawHttp, DiskFs, HttpJsonRequest, HttpResponse, HttpResponseFuture, HttpStatusCode,
@@ -26,17 +26,17 @@ fn turn_without_linked_api_reports_not_configured() {
     let system =
         MemConstructionSystem::new::<StdThread, TokioExecutor>(mem_persistence(&root, "none"))
             .unwrap();
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
 
-    block_on(control.submit("run without api".to_string())).unwrap();
+    block_on(control.submit(Message::text("run without api"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
     assert!(
         events.iter().any(|event| {
             matches!(
                 event,
-                SessionEvent::Output { text } if text.contains("NotConfigured")
+                SessionEvent::Output(StreamPart::Delta(text)) if text.contains("NotConfigured")
             )
         }),
         "{events:?}"
@@ -131,7 +131,7 @@ impl ConstructionSystem for MemConstructionSystem {
     }
 
     fn new_session(&self) -> claw_agent::SessionId {
-        self.new_session()
+        self.new_session(claw_agent::SessionPersistence::Persistent)
     }
 
     fn open_session(
@@ -153,7 +153,7 @@ impl ConstructionSystem for DiskConstructionSystem {
     }
 
     fn new_session(&self) -> claw_agent::SessionId {
-        self.new_session()
+        self.new_session(claw_agent::SessionPersistence::Persistent)
     }
 
     fn open_session(
@@ -175,11 +175,11 @@ fn assert_construction_case<System: ConstructionSystem>(
         Ok(system) if expect_ok => {
             let session = system.new_session();
             let (control, mut events) = system.open_session(session).unwrap();
-            block_on(control.submit(format!("construction config {case}"))).unwrap();
+            block_on(control.submit(Message::text(format!("construction config {case}")))).unwrap();
             let events = drain_until_turn_ended(&mut events);
             assert!(
                 events.iter().any(
-                    |event| matches!(event, SessionEvent::Output { text } if text == "construction-ok")
+                    |event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "construction-ok")
                 ),
                 "case {case}: {events:?}"
             );

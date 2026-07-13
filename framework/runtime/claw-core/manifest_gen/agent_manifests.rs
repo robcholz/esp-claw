@@ -1,8 +1,8 @@
 //! The **agent-manifest** generator.
 //!
 //! Self-contained codegen step: reads `resources/agents/<kind>/`, parses +
-//! validates each kind, and writes the typed `MANIFESTS: &[AgentManifest]` array
-//! to `<out_dir>/manifests.rs`.
+//! validates each kind, and writes the typed `ENTRIES: &[AgentCatalogEntry]`
+//! array to `<out_dir>/manifests.rs`.
 //!
 //! The whole step is sealed behind the single entry point [`generate`]; `main`
 //! only calls it. Other generators (if added) live in their own sibling modules
@@ -27,7 +27,7 @@ const OUTPUT_FILE: &str = "manifests.rs";
 /// generator skips it rather than parsing it as a manifest.
 const SHARED_DIR: &str = "common";
 
-/// Generate the agent-manifest statics.
+/// Generate the agent catalog.
 ///
 /// Reads `<manifest_dir>/resources/agents`, parses and validates every kind
 /// directory, and writes `<out_dir>/manifests.rs`. Registers the resources it
@@ -38,7 +38,7 @@ const SHARED_DIR: &str = "common";
 /// Returns an error if the resources directory cannot be read, a manifest is
 /// malformed/invalid (via [`parse_kind`]), no kinds are found, or the output
 /// file cannot be written — any of which fails the build.
-pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Result<()> {
+pub(crate) fn generate(manifest_dir: &Path, out_dir: &Path) -> Result<()> {
     let agents_dir = manifest_dir.join("resources/agents");
     // Re-run when a kind is added or removed.
     println!("cargo:rerun-if-changed={}", agents_dir.display());

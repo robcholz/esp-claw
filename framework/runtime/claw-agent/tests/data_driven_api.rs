@@ -6,8 +6,8 @@ use support::Sse;
 use std::collections::BTreeMap;
 
 use claw_agent::{
-    AgentError, AgentSystem, IterationId, OpenSessionError, SessionControlError, SessionEvent,
-    SessionEventStream, SessionId, TurnCause, TurnId,
+    AgentError, AgentSystem, IterationId, Message, OpenSessionError, SessionControlError,
+    SessionEvent, SessionEventStream, SessionId, StreamPart, TurnId, TurnOrigin,
 };
 use claw_checkpoint::DurablePart;
 use claw_interface::{
@@ -42,17 +42,17 @@ fn submit_streams_csv_reply_cases() {
             vec![assistant_text(expected_output)]
         };
         let system = build_mem_system(&root, bodies);
-        let session = system.new_session();
+        let session = system.new_session(claw_agent::SessionPersistence::Persistent);
         let (control, mut events) = system.open_session(session).unwrap();
 
-        block_on(control.submit(field(&row, "user_input").to_owned())).unwrap();
+        block_on(control.submit(Message::text(field(&row, "user_input")))).unwrap();
         let events = drain_until_turn_ended(&mut events);
 
         assert_eq!(
             events.first(),
             Some(&SessionEvent::TurnStarted {
                 turn: TurnId(1),
-                cause: TurnCause::UserSubmit,
+                origin: TurnOrigin::User,
             }),
             "case {case}"
         );
@@ -185,7 +185,7 @@ fn construction_csv_roots_accept_tempdirs_and_reject_blank_roots() {
                 Ok(system) => system,
                 Err(error) => panic!("case {case} should build: {error}"),
             };
-            let session = system.new_session();
+            let session = system.new_session(claw_agent::SessionPersistence::Persistent);
 
             assert_eq!(system.list_sessions(), vec![session], "case {case}");
             assert!(
@@ -247,7 +247,7 @@ enum ControlAfterClose {
 }
 
 fn lifecycle_open_twice(system: &support::MemAgentSystem) -> Option<String> {
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (_control, _events) = system.open_session(session).unwrap();
     match system.open_session(session) {
         Ok(_) => panic!("second open should fail"),
@@ -266,7 +266,7 @@ fn lifecycle_delete_unknown(system: &support::MemAgentSystem) -> Option<String> 
 }
 
 fn lifecycle_reopen_after_close(system: &support::MemAgentSystem) -> Option<String> {
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.close_session()).unwrap();
     assert_closed(&mut events);
@@ -281,7 +281,7 @@ fn lifecycle_control_after_close(
     system: &support::MemAgentSystem,
     control_kind: ControlAfterClose,
 ) -> Option<String> {
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.close_session()).unwrap();
     assert_closed(&mut events);
@@ -302,7 +302,7 @@ fn lifecycle_control_after_close(
 }
 
 fn lifecycle_delete_after_close(system: &support::MemAgentSystem) -> Option<String> {
-    let session = system.new_session();
+    let session = system.new_session(claw_agent::SessionPersistence::Persistent);
     let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.close_session()).unwrap();
     assert_closed(&mut events);
@@ -419,7 +419,7 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output { text } => Some(text.clone()),
+            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
             _ => None,
         })
         .collect()
