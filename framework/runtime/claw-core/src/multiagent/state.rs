@@ -2,18 +2,29 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::protocol::{AgentId, AgentKind};
 
-use super::model::SubagentStatus;
+use super::model::{SubagentStatus, SubagentTimeout};
 
 #[derive(Clone)]
 pub(super) struct NodeMeta {
     parent: Option<AgentId>,
     kind: AgentKind,
     name: Option<String>,
+    timeout: Option<SubagentTimeout>,
 }
 
 impl NodeMeta {
-    pub(super) fn new(parent: Option<AgentId>, kind: AgentKind, name: Option<String>) -> Self {
-        Self { parent, kind, name }
+    pub(super) fn new(
+        parent: Option<AgentId>,
+        kind: AgentKind,
+        name: Option<String>,
+        timeout: Option<SubagentTimeout>,
+    ) -> Self {
+        Self {
+            parent,
+            kind,
+            name,
+            timeout,
+        }
     }
 
     pub(super) fn parent(&self) -> Option<AgentId> {
@@ -27,18 +38,15 @@ impl NodeMeta {
     pub(super) fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
-}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PendingApproval {
-    pub(crate) agent: AgentId,
-    pub(crate) summary: String,
+    pub(super) fn timeout(&self) -> Option<SubagentTimeout> {
+        self.timeout
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ParkedApproval {
     pub(super) summary: String,
-    pub(super) prompted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +122,7 @@ impl MultiagentState {
         if self.root().is_some() || self.nodes.contains_key(&id) {
             return false;
         }
-        self.nodes.insert(id, NodeMeta::new(None, kind, None));
+        self.nodes.insert(id, NodeMeta::new(None, kind, None, None));
         true
     }
 
@@ -125,13 +133,18 @@ impl MultiagentState {
         id: AgentId,
         kind: AgentKind,
         name: Option<String>,
+        timeout: SubagentTimeout,
     ) -> bool {
         if !self.nodes.contains_key(&parent) || self.nodes.contains_key(&id) {
             return false;
         }
         self.nodes
-            .insert(id, NodeMeta::new(Some(parent), kind, name));
+            .insert(id, NodeMeta::new(Some(parent), kind, name, Some(timeout)));
         true
+    }
+
+    pub(super) fn has_children(&self, parent: AgentId) -> bool {
+        self.nodes.values().any(|meta| meta.parent == Some(parent))
     }
 
     pub(super) fn root_children(&self) -> Vec<AgentId> {
@@ -231,7 +244,7 @@ impl MultiagentState {
     pub(super) fn work(&self, root_running: bool, background_running: bool) -> MultiagentWork {
         let root = self.root();
         let root_ready = root.is_some_and(|root| self.ready.contains(&root));
-        if root_ready || root_running || self.has_unprompted_approval() {
+        if root_ready || root_running || self.has_pending_approval() {
             return MultiagentWork::Root;
         }
         let background_ready = self.ready.iter().any(|id| Some(*id) != root);
@@ -254,34 +267,17 @@ impl MultiagentState {
         }
     }
 
-    pub(super) fn has_unprompted_approval(&self) -> bool {
-        self.approvals
-            .front()
-            .is_some_and(|(_, pending)| !pending.prompted)
+    pub(super) fn has_pending_approval(&self) -> bool {
+        !self.approvals.is_empty()
     }
 
-    pub(super) fn active_approval(&self) -> Option<PendingApproval> {
+    pub(super) fn active_approval(&self) -> Option<(AgentId, &str)> {
         let (agent, pending) = self.approvals.front()?;
-        Some(PendingApproval {
-            agent: *agent,
-            summary: pending.summary.clone(),
-        })
-    }
-
-    pub(super) fn take_next_approval_summary(&mut self) -> Option<String> {
-        let (_, pending) = self.approvals.front_mut()?;
-        if pending.prompted {
-            return None;
-        }
-        pending.prompted = true;
-        Some(pending.summary.clone())
+        Some((*agent, pending.summary.as_str()))
     }
 
     pub(super) fn park_approval(&mut self, agent: AgentId, summary: String) {
-        let replacement = ParkedApproval {
-            summary,
-            prompted: false,
-        };
+        let replacement = ParkedApproval { summary };
         if let Some((_, pending)) = self
             .approvals
             .iter_mut()
@@ -327,7 +323,12 @@ mod tests {
 
     use crate::protocol::{AgentId, AgentKind};
 
+    use super::super::model::SubagentTimeout;
     use super::{MultiagentState, MultiagentWork, NodeMeta};
+
+    fn timeout() -> SubagentTimeout {
+        SubagentTimeout::from_millis(60_000).expect("non-zero timeout")
+    }
 
     #[test]
     fn topology_owns_descendant_and_subtree_rules() {
@@ -336,8 +337,14 @@ mod tests {
         let grandchild = AgentId(3);
         let mut state = MultiagentState::default();
         assert!(state.insert_root(root, AgentKind::from_static("test")));
-        assert!(state.insert_child(root, child, AgentKind::from_static("test"), None));
-        assert!(state.insert_child(child, grandchild, AgentKind::from_static("test"), None));
+        assert!(state.insert_child(root, child, AgentKind::from_static("test"), None, timeout(),));
+        assert!(state.insert_child(
+            child,
+            grandchild,
+            AgentKind::from_static("test"),
+            None,
+            timeout(),
+        ));
 
         assert!(state.is_strict_descendant(root, grandchild));
         assert_eq!(state.depth(grandchild), Some(2));
@@ -351,11 +358,21 @@ mod tests {
         let nodes = BTreeMap::from([
             (
                 first,
-                NodeMeta::new(Some(second), AgentKind::from_static("test"), None),
+                NodeMeta::new(
+                    Some(second),
+                    AgentKind::from_static("test"),
+                    None,
+                    Some(timeout()),
+                ),
             ),
             (
                 second,
-                NodeMeta::new(Some(first), AgentKind::from_static("test"), None),
+                NodeMeta::new(
+                    Some(first),
+                    AgentKind::from_static("test"),
+                    None,
+                    Some(timeout()),
+                ),
             ),
         ]);
         let state = MultiagentState::restored(nodes, Default::default(), Default::default());
@@ -370,7 +387,7 @@ mod tests {
         let child = AgentId(2);
         let mut state = MultiagentState::default();
         assert!(state.insert_root(root, AgentKind::from_static("test")));
-        assert!(state.insert_child(root, child, AgentKind::from_static("test"), None));
+        assert!(state.insert_child(root, child, AgentKind::from_static("test"), None, timeout(),));
 
         assert_eq!(state.work(false, false), MultiagentWork::None);
         state.enqueue(child);
@@ -380,19 +397,16 @@ mod tests {
     }
 
     #[test]
-    fn approvals_are_prompted_in_queue_order() {
+    fn approvals_are_resolved_in_queue_order() {
         let first = AgentId(1);
         let second = AgentId(2);
         let mut state = MultiagentState::default();
         state.park_approval(first, "first".to_owned());
         state.park_approval(second, "second".to_owned());
 
-        assert_eq!(state.take_next_approval_summary().as_deref(), Some("first"));
-        assert!(!state.has_unprompted_approval());
+        assert_eq!(state.active_approval(), Some((first, "first")));
+        assert!(state.has_pending_approval());
         assert!(state.remove_approval(first));
-        assert_eq!(
-            state.take_next_approval_summary().as_deref(),
-            Some("second")
-        );
+        assert_eq!(state.active_approval(), Some((second, "second")));
     }
 }
