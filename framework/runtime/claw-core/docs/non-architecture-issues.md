@@ -41,9 +41,8 @@ Priorities in this document mean:
 
 | ID | Priority | Area | Problem |
 | --- | --- | --- | --- |
-| `NAR-001` | P0 | Tools | `tool_groups` is described as an allowlist but omitted hidden groups remain discoverable and loadable. |
 | `NAR-002` | P1 | Skills | **Resolved:** per-kind skill baking was removed; every agent receives the AgentSystem's shared skill catalog. |
-| `NAR-003` | P2 | Spawn policy | The `allowed_kinds` comment says the policy is not enforced although runtime code enforces it. |
+| `NAR-003` | P2 | Spawn policy | **Resolved:** `allowed_kinds` is projected into `SpawnPolicy` and enforced consistently by spawn discovery and execution. |
 | `NAR-004` | P1 | Memory | “Per-agent” long-term memory is physically scoped by agent kind, so same-kind agents share a store. |
 | `NAR-005` | P1 | Checkpoints | **Resolved during the boundary refactor:** the unused second construction path was removed. |
 | `NAR-006` | P1 | Public API | The committed `claw-core` API snapshot does not describe the current API. |
@@ -53,11 +52,11 @@ Priorities in this document mean:
 | `NAR-010` | P2 | Documentation | Several source comments and repository guides contradict current Rust behavior. |
 | `NAR-011` | P2 | Dependencies | **Resolved:** tool baking is feature-gated as host build support and stale dependencies were removed. |
 | `NAR-012` | P1 | Manifests | **Resolved:** decorative `schema_version` fields were removed from baked manifests. |
-| `NAR-013` | P1 | Manifests | A missing `tool_block_retries` field silently changes policy to zero retries. |
+| `NAR-013` | P1 | Manifests | **Resolved:** `tool_block_retries` is required in every agent manifest. |
 | `NAR-014` | P1 | Permissions | **Resolved:** every session exposes a durable, live `Deny` / `Ask` / `AllowAll` permission level. |
 | `NAR-015` | P1 | Checkpoints | Several checkpoint decoders ignore schema versions or silently normalize invalid state. |
 | `NAR-016` | P0 | Subagents | **Resolved:** each live agent now has a stable slot whose inbox survives while the agent is in flight. |
-| `NAR-017` | P0 | Concurrency | A shared async LLM lease keeps only one waiter waker, so concurrent extraction can stall indefinitely. |
+| `NAR-017` | P0 | Concurrency | **Resolved:** the shared async LLM lease uses a waiter-aware single-item channel. |
 | `NAR-018` | P0 | Tests | Control-progress tests race their workers and can leave the test process hung after failure. |
 | `NAR-019` | P0 | Tests | The backend retry matrix expects six transient HTTP calls but the runtime makes four. |
 | `NAR-020` | P0 | Tests | The built-in subagent fixture expects an obsolete unknown-kind error fragment. |
@@ -68,37 +67,6 @@ Priorities in this document mean:
 | `NAR-027` | P1 | Tracing | **Resolved:** only explicit `counter.<series>` fields create Chrome counter tracks. |
 
 ## Behavior and Configuration Contracts
-
-### NAR-001: `tool_groups` does not currently form a strict allowlist
-
-`AgentManifest::tool_groups` and the factory comments describe the field as the
-set of registry groups an agent may use. The implementation calls
-`ToolSet::retain_registry_groups`, which changes omitted registry tools to
-`Disabled` rather than removing or permanently denying them.
-
-Capability groups registered by `claw-cabi` use `default_visibility = false`.
-A disabled tool with that visibility is added to the discovery catalog, and
-`tool_load` can enable it durably. Therefore an omitted capability group may be
-found with `tool_search` and enabled after the manifest projection is applied.
-
-Current evidence:
-
-- `src/agent/manifest.rs` (`AgentManifest::tool_groups`);
-- `src/agent/factory/create.rs` (`retain_registry_groups` call);
-- `framework/runtime/claw-tool/src/set.rs` (`retain_registry_groups`, `is_loadable`,
-  `refresh_discovery_catalog`, and `apply_pending_tool_loads`);
-- `framework/runtime/claw-cabi/src/tool.rs`
-  (`ToolGroup::new(group_id, false, tools)`).
-
-This may be either a policy bypass or an inaccurately named lazy-loading
-contract. It must be decided explicitly.
-
-Exit condition:
-
-- If the field is an allowlist, omitted groups cannot be searched, loaded, or
-  called, and a test proves all three properties.
-- If the field is an initial-visibility list, rename/re-document the field and
-  add a test proving the intended discovery/load behavior.
 
 ### NAR-002: manifest skill ids are catalog-only
 
@@ -127,17 +95,20 @@ the shared filesystem-backed `SkillSet` assembled from `skill_roots`.
 
 ### NAR-003: `allowed_kinds` documentation is stale
 
-`AgentManifest::allowed_kinds` says the policy is “not yet enforced at
-runtime.” `SpawnSubagentTool` rejects disallowed kinds before emitting a graph
-effect, and `subagent_list_spawnable` is built from the same policy.
+**Status: resolved during the multiagent refactor.**
+
+The obsolete `AgentManifest` field and its “not yet enforced” comment were
+removed. The generated `MultiagentManifest` now feeds one `SpawnPolicy` shared
+by `subagent_list_spawnable` and `subagent_spawn`; the spawn path rejects a
+disallowed kind before requesting a child. The manifest-generator comment now
+states that `allowed_kinds` is runtime-enforced.
 
 Current evidence:
 
-- `src/agent/manifest.rs` (`allowed_kinds` field comment);
-- `src/agent/tools/spawn_subagent.rs` (`SpawnPolicy::allows` check).
-
-Exit condition: update the field and manifest-generator documentation to state
-the actual enforcement point, then keep an allowed/disallowed spawn test.
+- `manifest_gen/model.rs` (`SpawnJson::allowed_kinds`);
+- `src/config/catalog.rs` (`MultiagentManifest`);
+- `src/multiagent/policy.rs` (`SpawnPolicy`);
+- `src/multiagent/tools/list_spawnable.rs` and `spawn.rs`.
 
 ### NAR-004: long-term memory scope is named inconsistently
 
@@ -201,20 +172,12 @@ failure is the format compatibility boundary.
 
 ### NAR-013: missing tool-block policy silently falls back to zero
 
-`RuntimeJson::tool_block_retries` uses `#[serde(default)]`. Omitting the field
-therefore produces a valid manifest with a stricter zero-retry policy, even
-though all current manifests specify the value explicitly. A typo or incomplete
-manifest changes behavior instead of failing the build.
+**Status: resolved.**
 
-Current evidence:
-
-- `manifest_gen/model.rs` (`RuntimeJson::tool_block_retries`);
-- `src/agent/manifest.rs` (documents the zero fallback);
-- both checked-in `resources/agents/*/agent.json` files specify the field.
-
-Exit condition: make the field required and add a missing-field failure test,
-or explicitly define it as optional product behavior with a schema-backed
-compatibility reason.
+`RuntimeJson::tool_block_retries` no longer uses `#[serde(default)]`. Every
+checked-in `resources/agents/*/agent.json` must now specify the policy, and an
+omission fails manifest deserialization during the build instead of silently
+selecting zero retries.
 
 ### NAR-014: product assembly always allows tool calls
 
@@ -266,23 +229,17 @@ result. The lifecycle matrix forces the parent to remain in flight until the
 auto-terminated child finishes and verifies that the parent still receives the
 result.
 
-### NAR-017: shared async LLM lease can lose waiters
+### NAR-017: shared async LLM lease can lose waiters (resolved)
 
-`SharedAsyncLlmState` stores only one `Option<Waker>`. The shared
-`LlmExtractor` can be awaited by several agents concurrently, so each later
-pending poll replaces the previous waiter's waker. Returning the lease wakes
-only the last waiter; an earlier waiter can remain asleep indefinitely even
-though the lease becomes available.
+`SharedAsyncLlm` now stores its single `ClawApiAsync` as the token in a bounded
+async channel. `lease()` receives the token and `AsyncLlmLease::drop` returns
+it, leaving waiter registration, cancellation, and wakeup to `async-channel`
+instead of a hand-written single `Waker` slot.
 
-Current evidence:
-
-- `src/memory/async_llm.rs` owns the single waker slot (moved from
-  `long_term_memory_adapter/async_llm.rs` during the boundary refactor);
-- `LongTermDeps` shares one extractor across all agents created by a factory.
-
-Exit condition: use a waiter-aware lease primitive or maintain and wake a
-deduplicated waiter set, then cover at least two concurrent extractor waiters
-with a progress test.
+The unit test polls two waiting lease futures with independent wakers and only
+repolls futures that were signalled. Both waiters acquire the client in turn,
+so lease progress no longer depends on all actors sharing the engine's top-level
+waker.
 
 ### NAR-018: control-progress tests are racy and can hang after failure
 
@@ -575,9 +532,10 @@ Existing tests cover individual tool-set operations, but the audit found no
 test combining manifest projection, a hidden registry group, discovery, and
 `tool_load`.
 
-Exit condition: add black-box tests for the final decision in `NAR-001`. The
-tests should use product-visible behavior rather than opening new internal APIs
-solely for test access.
+Exit condition: when the roadmap's agent/tool event-bus work lands, add
+black-box tests proving that baked `tool_groups` filters hidden registry groups
+before discovery, loading, and invocation. The tests should use product-visible
+behavior rather than opening new internal APIs solely for test access.
 
 ## Documentation and Comment Drift
 
@@ -585,8 +543,6 @@ solely for test access.
 
 Known remaining examples:
 
-- `src/agent/manifest.rs` says `allowed_kinds` is not enforced; the spawn tool
-  enforces it.
 - `src/agent/generic_agent.rs` says HTTP/timer transports are injected; the
   construction path currently creates them through `Default`.
 - long-term-memory comments alternate between per-agent and per-kind semantics

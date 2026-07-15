@@ -22,7 +22,8 @@ pub(crate) struct AgentJson {
 pub(crate) struct SpawnJson {
     /// Gates the `subagent_spawn` tool.
     pub(crate) enabled: bool,
-    /// Intended allowlist of kinds this agent may spawn (`"*"` = any).
+    /// Runtime-enforced allowlist of kinds this agent may spawn
+    /// (`"*"` = any known kind).
     pub(crate) allowed_kinds: Vec<String>,
 }
 
@@ -32,7 +33,6 @@ pub(crate) struct RuntimeJson {
     /// LLM retry count per iteration.
     pub(crate) retries: u32,
     /// Consecutive gating-blocked tool rounds to tolerate.
-    #[serde(default)]
     pub(crate) tool_block_retries: u32,
 }
 
