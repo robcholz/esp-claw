@@ -42,17 +42,17 @@ Priorities in this document mean:
 | ID | Priority | Area | Problem |
 | --- | --- | --- | --- |
 | `NAR-001` | P0 | Tools | `tool_groups` is described as an allowlist but omitted hidden groups remain discoverable and loadable. |
-| `NAR-002` | P1 | Skills | Manifest skill ids are parsed and baked but ignored when an agent's skill catalog is assembled. |
+| `NAR-002` | P1 | Skills | **Resolved:** per-kind skill baking was removed; every agent receives the AgentSystem's shared skill catalog. |
 | `NAR-003` | P2 | Spawn policy | The `allowed_kinds` comment says the policy is not enforced although runtime code enforces it. |
 | `NAR-004` | P1 | Memory | “Per-agent” long-term memory is physically scoped by agent kind, so same-kind agents share a store. |
 | `NAR-005` | P1 | Checkpoints | **Resolved during the boundary refactor:** the unused second construction path was removed. |
 | `NAR-006` | P1 | Public API | The committed `claw-core` API snapshot does not describe the current API. |
 | `NAR-007` | P1 | CI | Public API checks are not reproducible from the checked-in toolchain and are not run by a checked-in workflow. |
 | `NAR-008` | P0 | Tests | The adjacent `claw-agent` integration baseline is not green; Cargo initially exposes only the first failing binary. |
-| `NAR-009` | P1 | Tests | Compound tool-policy and manifest-skill contracts have no behavioral coverage. |
+| `NAR-009` | P1 | Tests | The compound tool-policy contract has no behavioral coverage. |
 | `NAR-010` | P2 | Documentation | Several source comments and repository guides contradict current Rust behavior. |
-| `NAR-011` | P2 | Dependencies | Build-only tool baking is exposed by the runtime `claw-tool` crate and leaves manifest debris. |
-| `NAR-012` | P1 | Manifests | Manifest `schema_version` fields are required in files but ignored by the parser. |
+| `NAR-011` | P2 | Dependencies | **Resolved:** tool baking is feature-gated as host build support and stale dependencies were removed. |
+| `NAR-012` | P1 | Manifests | **Resolved:** decorative `schema_version` fields were removed from baked manifests. |
 | `NAR-013` | P1 | Manifests | A missing `tool_block_retries` field silently changes policy to zero retries. |
 | `NAR-014` | P1 | Permissions | **Resolved:** every session exposes a durable, live `Deny` / `Ask` / `AllowAll` permission level. |
 | `NAR-015` | P1 | Checkpoints | Several checkpoint decoders ignore schema versions or silently normalize invalid state. |
@@ -102,6 +102,8 @@ Exit condition:
 
 ### NAR-002: manifest skill ids are catalog-only
 
+**Status: resolved.**
+
 The build-time schema says `skills/skills.json` lists the skill ids the kind
 loads. Parsing, inheritance, validation, and code generation preserve those
 ids. At runtime, `FsAgentFactory::resolve_config` only emits the
@@ -117,9 +119,11 @@ Current evidence:
 - `src/agent/manifest.rs` (`AgentManifest::skills`);
 - `src/agent/factory/create.rs` (`resolve_config`).
 
-Exit condition: either filter the agent skill set to the manifest ids, with
-unknown-id validation and a non-empty fixture test, or redefine the field as
-metadata and remove the claim that it controls loaded skills.
+Resolution: skills are AgentSystem-level runtime data, not agent-kind manifest
+data. The `skills/skills.json` resources, parser and code-generation fields,
+runtime manifest field, and catalog-only trace event were removed. Agent kinds
+still select instructions, tool groups, and spawn policy; every agent receives
+the shared filesystem-backed `SkillSet` assembled from `skill_roots`.
 
 ### NAR-003: `allowed_kinds` documentation is stale
 
@@ -176,21 +180,24 @@ an already-configured checkpoint coordinator and introduces no second default.
 
 ### NAR-012: manifest versions are decorative
 
-`agent.json`, `tools/tools.json`, and `skills/skills.json` all require a
-`schema_version`, but the build-time serde shapes suppress the resulting dead
-field warning and never validate the value. A file declaring an unknown version
-is therefore accepted and interpreted as the current shape. The version cannot
-provide compatibility or reject unsupported data in its present form.
+**Status: resolved.**
+
+`agent.json` and `tools/tools.json` require a `schema_version`, but the
+build-time serde shapes suppress the resulting dead field warning and never
+validate the value. A file declaring an unknown version is therefore accepted
+and interpreted as the current shape. The version cannot provide compatibility
+or reject unsupported data in its present form.
 
 Current evidence:
 
-- `manifest_gen/model.rs` (`AgentJson`, `ToolsJson`, and `SkillsJson`);
+- `manifest_gen/model.rs` (`AgentJson` and `ToolsJson`);
 - `manifest_gen/parse.rs` (no version validation);
-- `resources/agents/**/{agent.json,tools/tools.json,skills/skills.json}`.
+- `resources/agents/**/{agent.json,tools/tools.json}`.
 
-Exit condition: either remove the unused version fields from the format and
-fixtures, or validate supported versions and add unsupported-version tests. Do
-not keep a version field solely for hypothetical future formats.
+Resolution: the unused fields were removed from `AgentJson`, `ToolsJson`, and
+all checked-in agent manifest resources. These files are compiled together with
+their parser and have no independent runtime or persistence lifecycle, so build
+failure is the format compatibility boundary.
 
 ### NAR-013: missing tool-block policy silently falls back to zero
 
@@ -566,12 +573,11 @@ Exit condition: route those assertions through the constructed
 
 Existing tests cover individual tool-set operations, but the audit found no
 test combining manifest projection, a hidden registry group, discovery, and
-`tool_load`. There is also no non-empty manifest skill fixture proving that two
-agent kinds receive different skill catalogs.
+`tool_load`.
 
-Exit condition: add black-box tests for the final decisions in `NAR-001` and
-`NAR-002`. The tests should use product-visible behavior rather than opening new
-internal APIs solely for test access.
+Exit condition: add black-box tests for the final decision in `NAR-001`. The
+tests should use product-visible behavior rather than opening new internal APIs
+solely for test access.
 
 ## Documentation and Comment Drift
 
@@ -601,6 +607,8 @@ update the repository routing docs to distinguish the C and Rust runtimes.
 
 ### NAR-011: build-only baking code leaks into runtime dependencies
 
+**Status: resolved.**
+
 `claw-tool` unconditionally exposes `pub mod bake`, whose filesystem validator
 uses `anyhow`. The only production-tree caller found is the `claw-core` build
 script, yet `anyhow` is a normal `claw-tool` dependency rather than a build-only
@@ -619,10 +627,12 @@ Current evidence:
 - `manifest_gen/main.rs` (the only `claw_tool::bake` caller found);
 - `Cargo.toml` (`dotenvy` and duplicate `serde_json` dev entries).
 
-Exit condition: move or feature-gate the baking validator so it is not in the
-runtime API, move `anyhow` to the resulting host/build-only dependency surface,
-remove unused/redundant `claw-core` dev dependencies, and run the workspace
-build/tests for host and firmware targets.
+Resolution: `claw-tool::bake` is available only through the explicit
+`build-support` feature. With workspace resolver version 2, `claw-core` enables
+that feature only for its host build-dependency, while the runtime dependency
+keeps the default API and excludes `anyhow`. `anyhow` remains a dev-dependency
+for `claw-tool` tests. The unused `dotenvy` and duplicate `serde_json`
+dev-dependencies were removed from `claw-core`.
 
 ## Related Register
 
