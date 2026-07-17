@@ -11,7 +11,7 @@ pub(crate) struct AgentJson {
     pub(crate) kind: String,
     /// Human/model-facing summary of the kind's purpose.
     pub(crate) description: String,
-    /// Whether this kind may spawn subagents.
+    /// Root selection and subagent-spawn policy.
     pub(crate) spawn: SpawnJson,
     /// Per-agent runtime tuning.
     pub(crate) runtime: RuntimeJson,
@@ -20,6 +20,8 @@ pub(crate) struct AgentJson {
 /// The `spawn` block of `agent.json`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct SpawnJson {
+    /// Whether this kind is the one session root baked into the firmware.
+    pub(crate) root: bool,
     /// Gates the `subagent_spawn` tool.
     pub(crate) enabled: bool,
     /// Runtime-enforced allowlist of kinds this agent may spawn
@@ -36,9 +38,10 @@ pub(crate) struct RuntimeJson {
     pub(crate) tool_block_retries: u32,
 }
 
-/// `tools/tools.json` — the tool groups this kind may use.
+/// `tools/tools.json` — exact tool-group ids and tool names denied to this kind.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ToolsJson {
-    /// Tool group ids allowed for this agent kind.
-    pub(crate) tool_groups: Vec<String>,
+    /// Exact tool-group ids or tool names excluded from this agent kind.
+    pub(crate) tool_blacklist: Vec<String>,
 }

@@ -35,7 +35,7 @@ impl AgentCatalogEntry {
 pub(crate) struct AgentRuntimeManifest {
     retries: u32,
     tool_block_retries: u32,
-    tool_groups: &'static [&'static str],
+    tool_blacklist: &'static [&'static str],
     instructions: &'static str,
 }
 
@@ -48,8 +48,8 @@ impl AgentRuntimeManifest {
         self.tool_block_retries
     }
 
-    pub(crate) fn tool_groups(&self) -> &'static [&'static str] {
-        self.tool_groups
+    pub(crate) fn tool_blacklist(&self) -> &'static [&'static str] {
+        self.tool_blacklist
     }
 
     pub(crate) fn instructions(&self) -> &'static str {
@@ -81,4 +81,19 @@ pub(crate) fn entries() -> &'static [AgentCatalogEntry] {
     ENTRIES
 }
 
+/// The sole root kind selected and verified by the manifest generator.
+pub(crate) fn root_kind() -> &'static AgentKind {
+    &ROOT_KIND
+}
+
 include!(concat!(env!("OUT_DIR"), "/manifests.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baked_root_kind_is_a_catalog_entry() {
+        assert!(find(root_kind()).is_some());
+    }
+}

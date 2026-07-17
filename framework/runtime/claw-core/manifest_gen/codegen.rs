@@ -13,8 +13,8 @@ use quote::quote;
 use crate::parse::ParsedManifest;
 
 /// Render the full generated module body for `kinds` (assumed already sorted for
-/// deterministic output): a single catalog array.
-pub(crate) fn render(kinds: &[ParsedManifest]) -> String {
+/// deterministic output): the catalog array and its verified root identity.
+pub(crate) fn render(kinds: &[ParsedManifest], root_kind: &str) -> String {
     let entries = kinds.iter().map(render_entry);
 
     let body = quote! {
@@ -22,6 +22,9 @@ pub(crate) fn render(kinds: &[ParsedManifest]) -> String {
         const ENTRIES: &[AgentCatalogEntry] = &[
             #(#entries),*
         ];
+
+        #[doc = "The sole firmware-baked root agent kind."]
+        static ROOT_KIND: AgentKind = AgentKind::from_static(#root_kind);
     };
 
     format!(
@@ -38,7 +41,7 @@ fn render_entry(kind: &ParsedManifest) -> TokenStream {
     let allowed_kinds = kind.allowed_kinds.iter();
     let retries = kind.retries;
     let tool_block_retries = kind.tool_block_retries;
-    let tool_groups = kind.tool_groups.iter();
+    let tool_blacklist = kind.tool_blacklist.iter();
     let instructions = render_instructions(kind);
 
     quote! {
@@ -48,7 +51,7 @@ fn render_entry(kind: &ParsedManifest) -> TokenStream {
             runtime: AgentRuntimeManifest {
                 retries: #retries,
                 tool_block_retries: #tool_block_retries,
-                tool_groups: &[#(#tool_groups),*],
+                tool_blacklist: &[#(#tool_blacklist),*],
                 instructions: #instructions,
             },
             multiagent: MultiagentManifest {
