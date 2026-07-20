@@ -32,4 +32,6 @@ pub use protocol::{
     AgentId, InputRequestId, InputRequestKind, IterationId, Message, SessionEvent, SessionId,
     SessionPersistence, StreamPart, ToolCall, TurnId, TurnOrigin,
 };
-pub use session::{OpenSessionError, SessionControl, SessionControlError, SessionEventStream};
+pub use session::{
+    OpenSessionError, SessionControl, SessionControlError, SessionCreateError, SessionEventStream,
+};
