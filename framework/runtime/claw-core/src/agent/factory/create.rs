@@ -3,16 +3,17 @@ use std::sync::Arc;
 use claw_context::{Block, BlockKind};
 use claw_interface::http::StreamingHttp;
 use claw_interface::{ClawFs, ClawHttp, ClawTimer};
-use claw_memory::{Compactor, TranscriptStore};
+use claw_memory::TranscriptStore;
 
-use crate::agent::base_agent::{AgentCommand, BaseAgent, BaseAgentConfig};
+use crate::agent::base_agent::{AgentCommand, BaseAgent, BaseAgentConfig, ContextAdapter};
 use crate::agent::config::{AgentConfig, AgentConfigError};
-use crate::agent::tools::discovery_tools;
-use crate::config::catalog as agent_catalog;
-use crate::memory::{
-    CompactionPolicy, ConversationHistoryContextAdapter, LlmCompactor,
-    LongTermMemoryContextAdapter, ProfileContextAdapter,
+use crate::agent::context_adapters::{
+    AgentModeContextAdapter, AgentResumeNotice, ConversationHistoryContextAdapter,
+    ProfileContextAdapter, ResumedContextAdapter, SkillContextAdapter,
 };
+use crate::agent::effect::agent_effect_channel;
+use crate::agent::tools::internal_tools;
+use crate::config::catalog as agent_catalog;
 use crate::protocol::{AgentId, AgentKind, Message};
 
 use super::error::FsAgentCreateError;
@@ -58,11 +59,23 @@ impl<
             }
             FsAgentCreateError::Config(error)
         })?;
+        let (mode_state, resumed_state, resume_notice) = match environment.resume {
+            Some(resume) => {
+                let (state, inflight_toolcalls) = resume.into_parts();
+                let (mode, resumed) = state.into_parts();
+                let notice = AgentResumeNotice::new(inflight_toolcalls);
+                (Some(mode), Some(resumed), Some(notice))
+            }
+            None => (None, None, None),
+        };
         let mut tools = self.tools.tool_set_with_blacklist(config.tool_blacklist);
-        tools.add_group(discovery_tools(tools.discovery()))?;
+        let (effect_emitter, effect_inbox) = agent_effect_channel();
+        tools.add_group(internal_tools(effect_emitter.clone()))?;
         for extension in environment.extension_tools {
             tools.add_group(extension)?;
         }
+        let resumed_adapter =
+            ResumedContextAdapter::new(resumed_state, resume_notice, tools.discovery());
 
         // Every agent gets a transcript for context management; `persists` only
         // decides whether it is written to disk.
@@ -84,19 +97,50 @@ impl<
         };
         let conversation_history_store = store.clone();
 
-        // This is the single configured-agent assembly point. BaseAgent adds
-        // its invariant built-ins; the baked blacklist projects them uniformly.
+        let conversation_history =
+            ConversationHistoryContextAdapter::with_llm_compaction::<Http, Timer>(
+                conversation_history_store,
+                Arc::clone(&self.api_manager),
+                COMPACTION_TRIGGER_TOKENS,
+                COMPACTION_KEEP_RECENT_TOKENS,
+                COMPACTION_SEGMENT_TOKEN_BUDGET,
+            );
+        let profile_adapter = ProfileContextAdapter::new(self.profile.clone());
+        let adapter = match self.long_term.adapter(kind.as_str()) {
+            Ok(adapter) => adapter,
+            Err(error) => {
+                tracing::error!(
+                    name: "context_adapter_attach_failed",
+                    agent = %id,
+                    adapter = "long_term",
+                    kind = %kind.as_str(),
+                );
+                return Err(FsAgentCreateError::LongTerm(error));
+            }
+        };
+        // Factory is the only configured-agent assembly point. BaseAgent sees
+        // one generic, immutable adapter set; concrete mode, memory, and skill
+        // semantics do not leak into its runtime protocol. ResumedContextAdapter
+        // is the boundary that contributes resume context and exposes the pure
+        // discovery group implemented alongside the resumed adapter.
+        let context_adapters: Vec<Box<dyn ContextAdapter>> = vec![
+            Box::new(AgentModeContextAdapter::new(mode_state, effect_emitter)),
+            Box::new(resumed_adapter),
+            Box::new(conversation_history),
+            Box::new(SkillContextAdapter::new(config.skills)),
+            Box::new(profile_adapter),
+            Box::new(adapter),
+        ];
         let base_config = BaseAgentConfig {
-            store,
+            transcript: Box::new(store),
             tools,
+            effect_inbox,
             permission_policy: environment.permission_policy,
-            skills: config.skills,
             agent_instruction: Block::new(BlockKind::AgentInstruction, config.system_prompt),
             inherited_context: environment.inherited_context,
+            context_adapters,
             retry_policy: config.retry_policy,
             block_retries: config.tool_block_retries,
-            initial_mode: environment.initial_mode,
-            resume: environment.resume,
         };
         let mut agent = match BaseAgent::<Http, Timer>::build(base_config) {
             Ok(agent) => agent,
@@ -109,67 +153,6 @@ impl<
                 return Err(FsAgentCreateError::Agent(error));
             }
         };
-
-        let compactor: Box<dyn Compactor> = Box::new(LlmCompactor::<Http, Timer>::new(Arc::clone(
-            &self.api_manager,
-        )));
-        let conversation_history = ConversationHistoryContextAdapter::new(
-            conversation_history_store,
-            compactor,
-            CompactionPolicy::new(
-                COMPACTION_TRIGGER_TOKENS,
-                COMPACTION_KEEP_RECENT_TOKENS,
-                COMPACTION_SEGMENT_TOKEN_BUDGET,
-            ),
-        );
-        if let Err(error) = agent.register_context_adapter(Box::new(conversation_history)) {
-            tracing::error!(
-                name: "context_adapter_attach_failed",
-                agent = %id,
-                adapter = "conversation_history",
-                kind = %kind.as_str(),
-            );
-            return Err(FsAgentCreateError::Agent(error));
-        }
-
-        let profile_adapter = ProfileContextAdapter::new(self.profile.clone());
-        if let Err(error) = agent.register_context_adapter(Box::new(profile_adapter)) {
-            tracing::error!(
-                name: "context_adapter_attach_failed",
-                agent = %id,
-                adapter = "profile",
-                kind = %kind.as_str(),
-            );
-            return Err(FsAgentCreateError::ProfileContext(error));
-        }
-
-        let long_term = &self.long_term;
-        let agent_memory = match long_term.agent_store(kind.as_str()) {
-            Ok(store) => store,
-            Err(error) => {
-                tracing::error!(
-                    name: "context_adapter_attach_failed",
-                    agent = %id,
-                    adapter = "long_term",
-                    kind = %kind.as_str(),
-                );
-                return Err(FsAgentCreateError::LongTerm(error));
-            }
-        };
-        let adapter = LongTermMemoryContextAdapter::new(
-            agent_memory,
-            long_term.global.clone(),
-            Arc::clone(&long_term.extractor),
-        );
-        if let Err(error) = agent.register_context_adapter(Box::new(adapter)) {
-            tracing::error!(
-                name: "context_adapter_attach_failed",
-                agent = %id,
-                adapter = "long_term",
-                kind = %kind.as_str(),
-            );
-            return Err(FsAgentCreateError::LongTermContext(error));
-        }
 
         if !goal.as_str().trim().is_empty() {
             if let Err(error) = agent.send_command(AgentCommand::AppendMessage(goal)) {

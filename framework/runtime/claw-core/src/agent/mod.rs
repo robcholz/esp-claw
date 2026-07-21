@@ -6,13 +6,15 @@
 
 mod base_agent;
 mod config;
+mod context_adapters;
+mod effect;
 mod event;
 mod factory;
 mod iteration_loop;
 mod tools;
 
 pub(crate) use base_agent::{
-    AgentAbortHandle, AgentCommand, AgentCommandError, AgentMode, ApprovalDecision, BaseAgent,
+    AgentAbortHandle, AgentCommand, AgentCommandError, AgentState, ApprovalDecision, BaseAgent,
     TickOutcome,
 };
 pub(crate) use event::{AgentEvent, AgentEventBoundary, AgentRun};
