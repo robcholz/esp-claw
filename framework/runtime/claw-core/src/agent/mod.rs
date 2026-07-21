@@ -1,28 +1,25 @@
 //! Runtime for one agent in isolation.
 //!
 //! This module owns the agent state machine, LLM/tool loop, context adapters,
-//! and construction. Graphs, child lifecycles, and subagent tools belong to the
-//! orchestrator and enter here only as ordinary injected tool groups.
+//! and construction. Graphs, child lifecycles, and subagent tools belong to
+//! Multiagent and enter here only as ordinary injected tool groups.
 
+pub(crate) mod baked;
 mod base_agent;
-mod config;
 mod context_adapters;
-mod effect;
-mod event;
-mod factory;
-mod iteration_loop;
+mod manager;
 mod tools;
 
+pub(crate) use baked::AgentKind;
+pub use base_agent::IterationId;
 pub(crate) use base_agent::{
-    AgentAbortHandle, AgentCommand, AgentCommandError, AgentState, ApprovalDecision, BaseAgent,
-    TickOutcome,
+    AgentApprovalError, AgentCompletion, AgentError, AgentEvent, AgentInputRequest, AgentOutcome,
+    AgentState, ApprovalDecision, BaseAgent, IterationEvent, ToolCallId,
 };
-pub(crate) use event::{AgentEvent, AgentEventBoundary, AgentRun};
-pub(crate) use factory::{
-    AgentEnvironment, AgentResume, FsAgentCreateError, FsAgentFactory, FsAgentFactoryError,
-    TranscriptTarget,
-};
-pub(crate) use iteration_loop::{
-    CompletedKind, InterruptionControl, IterationLoop, IterationLoopError, IterationOutcome,
-    IterationStep,
+pub use context_adapters::ReasoningEffort;
+pub(crate) use context_adapters::ReasoningEffortHandle;
+pub use manager::AgentId;
+pub(crate) use manager::{
+    AdditionalAgentState, AgentCreateError, AgentIdAllocator, AgentManager, AgentManagerError,
+    PersistenceConfig,
 };

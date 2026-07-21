@@ -1,17 +1,22 @@
-//! One-session API, actor, durable settings/recovery state, and registry.
+//! Session lifecycle, public stream/control API, and actor-owned state.
 
 mod actor;
+mod agent_slot;
 mod api;
-mod approval;
-mod permission;
-mod persistence;
-mod registry;
+mod approval_resolver;
+mod command;
+mod event;
+mod manager;
+mod message;
+mod permission_policy;
+mod persistent;
 mod state;
 
-pub(crate) use actor::{SessionActor, SessionActorExit};
 pub use api::{
-    OpenSessionError, SessionControl, SessionControlError, SessionCreateError, SessionEventStream,
+    OpenSessionError, SessionControl, SessionControlError, SessionCreateError, SessionStream,
 };
-pub(crate) use api::{SessionCommand, SessionEndpoint};
-pub(crate) use persistence::{session_instance, SessionState, SESSION_STATE_NAME};
-pub(crate) use registry::SessionStore;
+pub(crate) use command::SessionEndpoint;
+pub use event::{InputRequestId, InputRequestKind, SessionEvent, TurnId, TurnOrigin};
+pub use manager::{SessionId, SessionPersistence};
+pub(crate) use manager::{SessionManager, SessionManagerInitError};
+pub use message::Message;

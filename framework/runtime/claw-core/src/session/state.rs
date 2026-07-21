@@ -1,184 +1,133 @@
-use crate::config::ReasoningEffort;
-use crate::protocol::{
-    InflightToolCall, InputRequestId, InputRequestIdAllocator, InputRequestKind, Message, TurnId,
-    TurnIdAllocator, TurnOrigin,
-};
+//! Durable state owned by the Session subsystem.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PendingInputRequest {
-    pub(super) id: InputRequestId,
-    pub(super) kind: InputRequestKind,
+use claw_api::ToolCall;
+use claw_permission::PermissionLevel;
+use claw_persistence::DurableState;
+use serde::{Deserialize, Serialize};
+
+use crate::agent::{AgentId, AgentIdAllocator, ReasoningEffort};
+
+use super::manager::SessionId;
+
+crate::define_id_allocator!(
+    /// Hands out process-unique session ids for the current runtime.
+    pub(super) SessionIdAllocator(SessionId),
+    SessionId(1)
+);
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(super) struct SessionManagerState {
+    agent_ids: AgentIdAllocator,
+    session_ids: SessionIdAllocator,
 }
 
-pub(super) enum PendingTurnInput {
-    Submit(Message),
-    Response {
-        kind: InputRequestKind,
-        message: Message,
-    },
+pub(super) fn next_agent(state: &DurableState<SessionManagerState>) -> AgentId {
+    state.get_mut().agent_ids.next()
 }
 
-struct ActiveTurn {
-    id: TurnId,
-    origin: TurnOrigin,
-    reasoning_effort: ReasoningEffort,
-    pending_input: Option<PendingTurnInput>,
-    input_request: Option<PendingInputRequest>,
-    toolcalls: Vec<InflightToolCall>,
+pub(super) fn next_session(state: &DurableState<SessionManagerState>) -> SessionId {
+    state.get_mut().session_ids.next()
 }
 
-pub(super) struct FinishedTurn {
-    pub(super) id: TurnId,
-    pub(super) toolcalls: Vec<InflightToolCall>,
+pub(super) fn ensure_next_session(state: &DurableState<SessionManagerState>, next: SessionId) {
+    let mut state = state.get_mut();
+    if state.session_ids.peek() < next {
+        state.session_ids = SessionIdAllocator::starting_at(next);
+    }
 }
 
-pub(crate) struct TurnState {
-    active_turn: Option<ActiveTurn>,
-    next_turn_id: TurnId,
-    next_input_request_id: InputRequestId,
+pub(super) fn ensure_next_agent(state: &DurableState<SessionManagerState>, next: AgentId) {
+    let mut state = state.get_mut();
+    if state.agent_ids.peek() < next {
+        state.agent_ids = AgentIdAllocator::starting_at(next);
+    }
 }
 
-impl Default for TurnState {
-    fn default() -> Self {
-        Self {
-            active_turn: None,
-            next_turn_id: TurnIdAllocator::new().peek(),
-            next_input_request_id: InputRequestIdAllocator::new().peek(),
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(super) struct SessionPersistentState {
+    pub(super) reasoning_effort: ReasoningEffort,
+    pub(super) permission_level: PermissionLevel,
+    pub(super) root_agent: Option<AgentId>,
+    /// Root-Agent calls that crossed the durable pre-execution boundary but
+    /// have not yet reached a durably settled outcome.
+    root_inflight_toolcalls: Vec<ToolCall>,
+}
+
+impl SessionPersistentState {
+    pub(super) fn clear_root(&mut self) {
+        self.root_agent = None;
+        self.root_inflight_toolcalls.clear();
+    }
+
+    pub(super) fn root_inflight_toolcalls(&self) -> &[ToolCall] {
+        &self.root_inflight_toolcalls
+    }
+
+    fn contains_root_inflight_toolcall(&self, call: &ToolCall) -> bool {
+        self.root_inflight_toolcalls
+            .iter()
+            .any(|inflight| inflight == call)
+    }
+
+    pub(super) fn add_root_inflight_toolcall(&mut self, call: &ToolCall) {
+        if self.contains_root_inflight_toolcall(call) {
+            return;
+        }
+        self.root_inflight_toolcalls.push(call.clone());
+    }
+
+    pub(super) fn remove_root_inflight_toolcall(&mut self, call: &ToolCall) -> bool {
+        if let Some(index) = self
+            .root_inflight_toolcalls
+            .iter()
+            .position(|inflight| inflight == call)
+        {
+            self.root_inflight_toolcalls.remove(index);
+            true
+        } else {
+            false
         }
     }
 }
 
-impl TurnState {
-    pub(super) fn has_active_turn(&self) -> bool {
-        self.active_turn.is_some()
+#[cfg(test)]
+mod tests {
+    use claw_api::ToolCall;
+    use claw_persistence::DurableState;
+
+    use super::{
+        ensure_next_agent, ensure_next_session, next_agent, next_session, SessionManagerState,
+        SessionPersistentState,
+    };
+    use crate::agent::AgentId;
+    use crate::session::SessionId;
+
+    #[test]
+    fn manager_state_owns_both_global_allocators() {
+        let state = DurableState::new(SessionManagerState::default());
+
+        ensure_next_session(&state, SessionId::new(4));
+        ensure_next_agent(&state, AgentId::new(7));
+
+        assert_eq!(next_session(&state), SessionId::new(4));
+        assert_eq!(next_agent(&state), AgentId::new(7));
     }
 
-    pub(super) fn active_turn_id(&self) -> Option<TurnId> {
-        self.active_turn.as_ref().map(|turn| turn.id)
-    }
-
-    pub(super) fn active_turn_origin(&self) -> Option<TurnOrigin> {
-        self.active_turn.as_ref().map(|turn| turn.origin)
-    }
-
-    pub(super) fn has_pending_input(&self) -> bool {
-        self.active_turn
-            .as_ref()
-            .is_some_and(|turn| turn.pending_input.is_some())
-    }
-
-    pub(super) fn begin_user_turn(
-        &mut self,
-        input: Message,
-        reasoning_effort: ReasoningEffort,
-    ) -> TurnId {
-        self.begin_turn(
-            TurnOrigin::User,
-            Some(PendingTurnInput::Submit(input.into_user())),
-            reasoning_effort,
-        )
-    }
-
-    pub(super) fn begin_subagent_turn(
-        &mut self,
-        origin: TurnOrigin,
-        reasoning_effort: ReasoningEffort,
-    ) -> TurnId {
-        debug_assert!(matches!(origin, TurnOrigin::Subagent { .. }));
-        self.begin_turn(origin, None, reasoning_effort)
-    }
-
-    fn begin_turn(
-        &mut self,
-        origin: TurnOrigin,
-        pending_input: Option<PendingTurnInput>,
-        reasoning_effort: ReasoningEffort,
-    ) -> TurnId {
-        debug_assert!(self.active_turn.is_none());
-        let id = self.next_turn_id;
-        self.next_turn_id = TurnId::new(id.0.saturating_add(1));
-        self.active_turn = Some(ActiveTurn {
-            id,
-            origin,
-            reasoning_effort,
-            pending_input,
-            input_request: None,
-            toolcalls: Vec::new(),
-        });
-        id
-    }
-
-    pub(super) fn request_input(
-        &mut self,
-        idle_origin: TurnOrigin,
-        kind: InputRequestKind,
-        reasoning_effort: ReasoningEffort,
-    ) -> Option<InputRequestId> {
-        if self.has_pending_input() {
-            return None;
-        }
-        if self.active_turn.is_none() {
-            self.begin_subagent_turn(idle_origin, reasoning_effort);
-        }
-        let turn = self.active_turn.as_mut()?;
-        if turn.input_request.is_some() {
-            return None;
-        }
-        let id = self.next_input_request_id;
-        self.next_input_request_id = InputRequestId::new(id.0.saturating_add(1));
-        turn.input_request = Some(PendingInputRequest { id, kind });
-        Some(id)
-    }
-
-    pub(super) fn active_input_request(&self) -> Option<&PendingInputRequest> {
-        self.active_turn.as_ref()?.input_request.as_ref()
-    }
-
-    pub(super) fn cancel_input_request(&mut self) -> Option<InputRequestId> {
-        self.active_turn
-            .as_mut()?
-            .input_request
-            .take()
-            .map(|request| request.id)
-    }
-
-    pub(super) fn respond_to_input(&mut self, request: InputRequestId, input: Message) -> bool {
-        let Some(turn) = self.active_turn.as_mut() else {
-            return false;
+    #[test]
+    fn root_inflight_toolcall_lifecycle_is_idempotent() {
+        let mut state = SessionPersistentState::default();
+        let call = ToolCall {
+            id: "call-1".to_owned(),
+            name: "profile_read".to_owned(),
+            arguments_json: r#"{"document":"user"}"#.to_owned(),
         };
-        if turn.input_request.as_ref().map(|pending| pending.id) != Some(request) {
-            return false;
-        }
-        let pending = turn
-            .input_request
-            .take()
-            .expect("validated input request is present");
-        turn.pending_input = Some(PendingTurnInput::Response {
-            kind: pending.kind,
-            message: input.into_user(),
-        });
-        true
-    }
 
-    pub(super) fn take_pending_input(&mut self) -> Option<PendingTurnInput> {
-        self.active_turn.as_mut()?.pending_input.take()
-    }
+        state.add_root_inflight_toolcall(&call);
+        state.add_root_inflight_toolcall(&call);
+        assert!(state.contains_root_inflight_toolcall(&call));
+        assert_eq!(state.root_inflight_toolcalls.len(), 1);
 
-    pub(super) fn reasoning_effort(&self) -> Option<ReasoningEffort> {
-        self.active_turn.as_ref().map(|turn| turn.reasoning_effort)
-    }
-
-    pub(super) fn record_tool_started(&mut self, call: InflightToolCall) {
-        if let Some(turn) = self.active_turn.as_mut() {
-            turn.toolcalls.push(call);
-        }
-    }
-
-    pub(super) fn finish_turn(&mut self) -> Option<FinishedTurn> {
-        let turn = self.active_turn.take()?;
-        Some(FinishedTurn {
-            id: turn.id,
-            toolcalls: turn.toolcalls,
-        })
+        assert!(state.remove_root_inflight_toolcall(&call));
+        assert!(!state.contains_root_inflight_toolcall(&call));
     }
 }

@@ -6,7 +6,9 @@ use claw_tool::{
     ToolOutput, ToolSpec,
 };
 
-use crate::protocol::{AgentKind, InflightToolCall, Message};
+use crate::agent::AgentKind;
+use crate::session::Message;
+use claw_api::ToolCall;
 
 use super::super::model::{SubagentTimeout, TranscriptText};
 use super::super::policy::SpawnPolicy;
@@ -84,9 +86,19 @@ impl SpawnSubagentTool {
             "timeout_ms",
         )?);
         if foreground {
-            let (_child, result) = self
+            let (_child, result) = match self
                 .control
-                .spawn_foreground(kind, Some(name), goal, timeout);
+                .spawn_foreground(kind, Some(name), goal, timeout)
+                .await
+            {
+                Ok(spawn) => spawn,
+                Err(message) => {
+                    return Ok(ToolOutput {
+                        output: message,
+                        ok: false,
+                    });
+                }
+            };
             let result = result.recv().await.map_err(|_| {
                 ToolError::InvokeRejected("foreground subagent result channel closed".to_owned())
             })?;
@@ -95,15 +107,24 @@ impl SpawnSubagentTool {
                 ok: result.ok(),
             })
         } else {
-            let source_call = InflightToolCall::new(
-                call.name(),
-                call.arguments_value().unwrap_or_else(|_| {
-                    serde_json::Value::String(call.arguments_json().to_owned())
-                }),
-            );
-            let child =
-                self.control
-                    .spawn_background(kind, Some(name.clone()), goal, timeout, source_call);
+            let source_call = ToolCall {
+                id: call.id().unwrap_or_default().to_owned(),
+                name: call.name().to_owned(),
+                arguments_json: call.arguments_json().to_owned(),
+            };
+            let child = match self
+                .control
+                .spawn_background(kind, Some(name.clone()), goal, timeout, source_call)
+                .await
+            {
+                Ok(child) => child,
+                Err(message) => {
+                    return Ok(ToolOutput {
+                        output: message,
+                        ok: false,
+                    });
+                }
+            };
             Ok(ToolOutput {
                 output: format!(
                     "Subagent {child} named '{name}' requested with a {} ms timeout; its result will be reported back when it finishes.",

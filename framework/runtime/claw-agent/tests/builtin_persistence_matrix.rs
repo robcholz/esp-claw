@@ -6,7 +6,9 @@ use support::Sse;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
-use claw_agent::{AgentSystem, IterationId, Message, SessionEvent, StreamPart, TurnId, TurnOrigin};
+use claw_agent::{
+    stream::StreamPart, AgentSystem, IterationId, Message, SessionEvent, TurnId, TurnOrigin,
+};
 use claw_interface::{
     Cancel, ClawFs, ClawHttp, DiskFs, HttpJsonRequest, HttpResponse, HttpResponseFuture,
     HttpStatusCode, ImmediateTimer, StdThread, TokioExecutor,
@@ -416,8 +418,9 @@ fn run_phase(
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let (control, mut events) = system.open_session(session).unwrap();
-    block_on(control.submit(Message::text(input))).unwrap();
+    let mut events = system.open_session(session).unwrap();
+    let control = events.control();
+    block_on(control.append(Message::text(input))).unwrap();
     let events = drain_until_turn_ended(&mut events);
     drop(system);
 

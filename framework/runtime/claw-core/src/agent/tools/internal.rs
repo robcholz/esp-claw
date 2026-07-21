@@ -5,7 +5,7 @@ use claw_tool::{
     ToolOutput, ToolSpec,
 };
 
-use crate::agent::effect::{AgentEffect, AgentEffectEmitter};
+use crate::agent::base_agent::{AgentEffect, AgentEffectEmitter};
 use crate::agent::tools::optional_string_argument;
 
 /// Build the always-visible core Agent control group.
@@ -55,27 +55,26 @@ impl SyncToolHandler for EndConversationTool {
 
 #[cfg(test)]
 mod tests {
-    use claw_tool::{RawToolInvocation, SyncToolHandler, ToolInvocation};
+    use claw_tool::{SyncToolHandler, ToolInvocation};
 
     use super::{AgentEffect, EndConversationTool};
-    use crate::agent::effect::agent_effect_channel;
+    use crate::agent::base_agent::agent_effect_channel;
 
     #[test]
     fn conversation_end_emits_a_generic_finish_effect() {
         let (effects, mut inbox) = agent_effect_channel();
-        let call = ToolInvocation::try_from(RawToolInvocation {
-            id: Some("call-test"),
-            name: "conversation_end",
-            arguments_json: r#"{"final_message":"Done."}"#,
-        })
+        let call = ToolInvocation::try_new(
+            Some("call-test"),
+            "conversation_end",
+            r#"{"final_message":"Done."}"#,
+        )
         .expect("valid invocation");
 
         EndConversationTool { effects }
             .invoke(&call)
             .expect("conversation_end succeeds");
 
-        let mut emitted = Vec::new();
-        inbox.drain_into(&mut emitted);
+        let emitted = inbox.drain();
         assert_eq!(
             emitted,
             vec![AgentEffect::Finish {

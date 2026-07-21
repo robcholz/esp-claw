@@ -8,7 +8,7 @@ use claw_tool::{
     ToolOutput, ToolSpec,
 };
 
-use crate::agent::effect::{AgentEffect, AgentEffectEmitter};
+use crate::agent::base_agent::{AgentEffect, AgentEffectEmitter};
 use crate::agent::tools::optional_string_argument;
 
 use super::{lock_mode, AgentModeState, SharedAgentMode};
@@ -158,20 +158,15 @@ fn success(output: &str) -> ToolOutput {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use claw_tool::{RawToolInvocation, SyncToolHandler, ToolInvocation};
+    use claw_tool::{SyncToolHandler, ToolInvocation};
 
     use super::{
         AgentEffect, AgentModeState, EnterPlanModeTool, ExitPlanModeTool, RequestClarificationTool,
     };
-    use crate::agent::effect::agent_effect_channel;
+    use crate::agent::base_agent::agent_effect_channel;
 
     fn invocation<'a>(name: &'a str, arguments_json: &'a str) -> ToolInvocation<'a> {
-        ToolInvocation::try_from(RawToolInvocation {
-            id: Some("call-test"),
-            name,
-            arguments_json,
-        })
-        .expect("valid invocation")
+        ToolInvocation::try_new(Some("call-test"), name, arguments_json).expect("valid invocation")
     }
 
     #[test]
@@ -207,8 +202,7 @@ mod tests {
             ))
             .expect("clarification succeeds");
 
-        let mut drained = Vec::new();
-        inbox.drain_into(&mut drained);
+        let drained = inbox.drain();
         assert_eq!(
             drained,
             vec![AgentEffect::Yield {
@@ -232,8 +226,7 @@ mod tests {
         .expect("cancel succeeds");
 
         assert_eq!(*mode.lock().expect("mode lock"), AgentModeState::Normal);
-        let mut drained = Vec::new();
-        inbox.drain_into(&mut drained);
+        let drained = inbox.drain();
         assert_eq!(
             drained,
             vec![AgentEffect::Yield {

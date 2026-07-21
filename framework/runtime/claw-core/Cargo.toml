@@ -3,7 +3,7 @@ name = "claw-core"
 authors = ["Finn(Ziheng) Sheng"]
 version = "0.1.0"
 edition = "2021"
-description = "Runtime primitives: orchestrator shell, channels, and iteration loop"
+description = "Agent execution runtime, Session control, and iteration primitives"
 # Agent manifests under `resources/agents/<kind>/` are parsed + validated at
 # compile time and emitted as typed catalog entries (see `manifest_gen/`),
 # so malformed metadata fails the build instead of the device at boot.
@@ -38,12 +38,17 @@ claw-persistence = { path = "../claw-persistence" }
 # Vetted async MPMC channel (smol family, same lineage as `edge-executor`). Each
 # open session gets one unbounded channel that carries its `SessionEvent` stream.
 async-channel = "2"
+# Direct generators for BaseAgent's owner-facing progress stream. This replaces
+# the former Future + bounded-channel bridge and makes each `yield` the natural
+# consumer poll boundary.
+async-stream = "0.3"
 # The `Stream` trait `async_channel::Receiver` implements, so
 # `SessionEventStream` can poll it. `default-features = false` keeps this
 # `no_std`-friendly for the device.
 futures-core = { version = "0.3", default-features = false }
 futures-lite = { version = "2", default-features = false, features = ["alloc"] }
-# NOTE: the `block_on` backend for the orchestrator worker is injected as a
+getset = "0.1.7"
+# NOTE: the `block_on` backend for the runtime worker is injected as a
 # `ClawExecutor` (edge-executor on device via `claw-sys`, tokio on host via
 # `claw-interface`), so `claw-core` no longer depends on a concrete executor.
 claw-memory = { path = "../claw-memory" }

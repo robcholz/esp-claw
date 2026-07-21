@@ -1,6 +1,6 @@
 //! Render parsed manifests into Rust source: a single `ENTRIES` array of typed
 //! `AgentCatalogEntry` values. The output is `include!`-d into
-//! `crate::agent_catalog`.
+//! `crate::agent::baked`.
 //!
 //! Generation uses `quote` to build a typed `proc_macro2::TokenStream` rather
 //! than hand-concatenating source strings, so string escaping, slice literals,
@@ -40,7 +40,6 @@ fn render_entry(kind: &ParsedManifest) -> TokenStream {
     let spawn_enabled = kind.spawn_enabled;
     let allowed_kinds = kind.allowed_kinds.iter();
     let retries = kind.retries;
-    let tool_block_retries = kind.tool_block_retries;
     let tool_blacklist = kind.tool_blacklist.iter();
     let instructions = render_instructions(kind);
 
@@ -50,7 +49,6 @@ fn render_entry(kind: &ParsedManifest) -> TokenStream {
             description: #description,
             runtime: AgentRuntimeManifest {
                 retries: #retries,
-                tool_block_retries: #tool_block_retries,
                 tool_blacklist: &[#(#tool_blacklist),*],
                 instructions: #instructions,
             },
@@ -67,8 +65,8 @@ fn render_entry(kind: &ParsedManifest) -> TokenStream {
 ///
 /// Both files are pulled in with `include_str!` and joined by `concat!` at
 /// compile time, so no instruction bytes are duplicated into the generated
-/// source. (`AgentConfig::from_manifest` trims the result, so an empty preamble
-/// contributes nothing.)
+/// source. Agent assembly trims the result, so an empty preamble contributes
+/// nothing.
 fn render_instructions(kind: &ParsedManifest) -> TokenStream {
     let own = kind
         .instructions_path
