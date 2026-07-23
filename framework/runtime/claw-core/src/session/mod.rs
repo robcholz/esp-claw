@@ -2,21 +2,22 @@
 
 mod actor;
 mod agent_slot;
-mod api;
 mod approval_resolver;
-mod command;
-mod event;
+mod control;
 mod manager;
 mod message;
-mod permission_policy;
-mod persistent;
+mod permission;
+mod persistence;
 mod state;
+mod stream;
 
-pub use api::{
-    OpenSessionError, SessionControl, SessionControlError, SessionCreateError, SessionStream,
-};
-pub(crate) use command::SessionEndpoint;
-pub use event::{InputRequestId, InputRequestKind, SessionEvent, TurnId, TurnOrigin};
-pub use manager::{SessionId, SessionPersistence};
+pub use approval_resolver::ApprovalResolverError;
+pub use control::{SessionControl, SessionControlError};
+pub use manager::{OpenSessionError, SessionCreateError, SessionId, SessionPersistence};
 pub(crate) use manager::{SessionManager, SessionManagerInitError};
 pub use message::Message;
+pub use stream::{
+    InputRequestId, InputRequestKind, IterationEvent, SessionCloseReason, SessionError,
+    SessionEvent, SessionEventError, SessionInputError, SessionStream, SessionTurnError, TurnEvent,
+    TurnEventError, TurnId, TurnOrigin,
+};

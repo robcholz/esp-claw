@@ -1,4 +1,4 @@
-//! Resolves a baked agent manifest and assembles the corresponding [`BaseAgent`](super::BaseAgent).
+//! Resolves a baked manifest and assembles the corresponding [`Agent`](super::Agent).
 
 mod construction;
 mod create;
@@ -19,8 +19,9 @@ use claw_skill::FsSkillRegistry;
 use claw_tool::ToolRegistry;
 
 use self::long_term::LongTermDeps;
-pub(crate) use create::{AdditionalAgentState, PersistenceConfig};
-pub(crate) use error::{AgentCreateError, AgentManagerError};
+pub(crate) use create::PersistenceConfig;
+pub use error::AgentCreateError;
+pub(crate) use error::AgentManagerError;
 
 crate::define_prefixed_id!(AgentId, "agent-", "agent");
 crate::define_id_allocator!(

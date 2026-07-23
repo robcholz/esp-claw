@@ -9,9 +9,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 
 use claw_agent::{
-    stream::StreamPart, AgentSystem, InputRequestId, InputRequestKind, IterationId, Message,
-    PermissionLevel, ReasoningEffort, SessionControlError, SessionEvent, ToolCall, TurnId,
-    TurnOrigin,
+    stream::StreamPart, AgentSystem, InputRequestId, InputRequestKind, IterationEvent, IterationId,
+    Message, PermissionLevel, ReasoningEffort, SessionControlError, SessionEvent, ToolCall,
+    TurnEvent, TurnId, TurnOrigin,
 };
 #[cfg(feature = "cache_profile")]
 use claw_api::ApiUsage;
@@ -51,55 +51,65 @@ fn session_events_close_each_content_stream_explicitly() {
     ]);
 
     let root = mem_root("agent-loop-stream-parts");
-    let system = build_matrix_system(&root);
-    apply_registry_ops(&system, "register|start", MatrixToolBehavior::Echo);
+    let system = build_matrix_system_with_tool(&root, MatrixToolBehavior::Echo);
+    apply_registry_ops(&system, "register|start");
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("exercise stream boundaries"))).unwrap();
     let protocol = drain_until_turn_ended(&mut events)
         .into_iter()
-        .filter(|event| {
-            matches!(
-                event,
-                SessionEvent::IterationStarted { .. }
-                    | SessionEvent::Reasoning(_)
-                    | SessionEvent::Output(_)
-                    | SessionEvent::ToolCalls(_)
-                    | SessionEvent::IterationEnded
-            )
-        })
+        .filter(|event| matches!(event, SessionEvent::Turn(TurnEvent::Iteration(_))))
         .collect::<Vec<_>>();
 
-    assert_eq!(
-        protocol,
-        vec![
-            SessionEvent::IterationStarted {
+    assert!(matches!(
+        protocol.as_slice(),
+        [
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Started {
                 iteration: IterationId(0),
-            },
-            SessionEvent::Reasoning(StreamPart::Delta("thinking".to_string())),
-            SessionEvent::Reasoning(StreamPart::End),
-            SessionEvent::Output(StreamPart::End),
-            SessionEvent::ToolCalls(StreamPart::Delta(ToolCall {
+            })),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Reasoning(
+                StreamPart::Delta(reasoning),
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Reasoning(
+                StreamPart::End,
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Output(
+                StreamPart::End,
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::Delta((call, _)),
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::End,
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Ended)),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Started {
+                iteration: IterationId(1),
+            })),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Reasoning(
+                StreamPart::End,
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Output(
+                StreamPart::Delta(output),
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Output(
+                StreamPart::End,
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::End,
+            ))),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Ended)),
+        ] if reasoning == "thinking"
+            && call == &ToolCall {
                 id: "call_matrix_1".to_string(),
                 name: "matrix_echo".to_string(),
                 arguments_json: arguments.to_string(),
-            })),
-            SessionEvent::ToolCalls(StreamPart::End),
-            SessionEvent::IterationEnded,
-            SessionEvent::IterationStarted {
-                iteration: IterationId(1),
-            },
-            SessionEvent::Reasoning(StreamPart::End),
-            SessionEvent::Output(StreamPart::Delta("finished".to_string())),
-            SessionEvent::Output(StreamPart::End),
-            SessionEvent::ToolCalls(StreamPart::End),
-            SessionEvent::IterationEnded,
-        ]
-    );
+            }
+            && output == "finished"
+    ));
 }
 
 #[test]
@@ -118,17 +128,13 @@ fn agent_loop_csv_tool_matrix_runs_tools_and_feeds_results_to_next_iteration() {
         ]);
 
         let root = mem_root("agent-loop-tools");
-        let system = build_matrix_system(&root);
-        apply_registry_ops(
-            &system,
-            field(&row, "registry_ops"),
-            parse_tool_behavior(field(&row, "tool_behavior")),
-        );
+        let behavior = parse_tool_behavior(field(&row, "tool_behavior"));
+        let system = build_matrix_system_with_tool(&root, behavior);
+        apply_registry_ops(&system, field(&row, "registry_ops"));
         let session = system
             .new_session(claw_agent::SessionPersistence::Persistent)
             .unwrap();
-        let mut events = system.open_session(session).unwrap();
-        let control = events.control();
+        let (control, mut events) = system.open_session(session).unwrap();
 
         block_on(control.append(Message::text(format!("run tool matrix {case}")))).unwrap();
         let events = drain_until_turn_ended(&mut events);
@@ -196,8 +202,7 @@ fn agent_loop_csv_llm_response_matrix_reports_errors_and_bounds_reasoning() {
         let session = system
             .new_session(claw_agent::SessionPersistence::Persistent)
             .unwrap();
-        let mut events = system.open_session(session).unwrap();
-        let control = events.control();
+        let (control, mut events) = system.open_session(session).unwrap();
 
         block_on(control.append(Message::text(format!("run llm response matrix {case}")))).unwrap();
         let events = drain_until_turn_ended(&mut events);
@@ -231,8 +236,7 @@ fn reasoning_effort_replaces_the_root_system_prompt_block_on_the_next_turn() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("first turn"))).unwrap();
     let _ = drain_until_turn_ended(&mut events);
@@ -267,8 +271,7 @@ fn permission_level_changes_during_a_turn_before_the_next_action_authorization()
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Deny)).unwrap();
     block_on(control.append(Message::text("switch while this turn is active"))).unwrap();
@@ -305,8 +308,7 @@ fn ask_permission_level_reaches_the_public_approval_flow() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Ask)).unwrap();
     block_on(control.append(Message::text("ask before running the tool"))).unwrap();
@@ -337,14 +339,14 @@ fn ask_permission_level_reaches_the_public_approval_flow() {
     assert!(
         !remaining_events
             .iter()
-            .any(|event| matches!(event, SessionEvent::InputRequested { .. })),
+            .any(|event| matches!(event, SessionEvent::Turn(TurnEvent::InputRequested { .. }))),
         "an accepted response created another input request: {remaining_events:?}"
     );
     assert_eq!(
         request_events
             .iter()
             .chain(&remaining_events)
-            .filter(|event| matches!(event, SessionEvent::TurnStarted { .. }))
+            .filter(|event| matches!(event, SessionEvent::Turn(TurnEvent::Started { .. })))
             .count(),
         1
     );
@@ -377,8 +379,7 @@ fn approval_response_requires_the_pending_request_id() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Ask)).unwrap();
     block_on(control.append(Message::text("ask before running the tool"))).unwrap();
@@ -428,8 +429,7 @@ fn ambiguous_approval_response_reissues_input_inside_the_same_turn() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Ask)).unwrap();
     block_on(control.append(Message::text("ask before running the tool"))).unwrap();
@@ -443,12 +443,12 @@ fn ambiguous_approval_response_reissues_input_inside_the_same_turn() {
     assert!(output_fragments(&clarification_events).is_empty());
     assert!(!clarification_events
         .iter()
-        .any(|event| matches!(event, SessionEvent::TurnEnded { .. })));
+        .any(|event| matches!(event, SessionEvent::Turn(TurnEvent::Ended { .. }))));
     assert_eq!(
         first_events
             .iter()
             .chain(&clarification_events)
-            .filter(|event| matches!(event, SessionEvent::TurnStarted { .. }))
+            .filter(|event| matches!(event, SessionEvent::Turn(TurnEvent::Started { .. })))
             .count(),
         1
     );
@@ -484,8 +484,7 @@ fn explicit_rejection_survives_a_switch_from_ask_to_allow_all() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Ask)).unwrap();
     block_on(control.append(Message::text("ask before running the tool"))).unwrap();
@@ -542,8 +541,7 @@ fn each_asked_call_is_resolved_separately_while_safe_calls_keep_running() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Ask)).unwrap();
     block_on(control.append(Message::text("run all three calls"))).unwrap();
@@ -621,8 +619,7 @@ fn permission_levels_are_isolated_between_sessions() {
     let denied_session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut denied_events = system.open_session(denied_session).unwrap();
-    let denied_control = denied_events.control();
+    let (denied_control, mut denied_events) = system.open_session(denied_session).unwrap();
     block_on(denied_control.set_permission_level(PermissionLevel::Deny)).unwrap();
     block_on(denied_control.append(Message::text("deny side effects"))).unwrap();
     let denied_events = drain_until_turn_ended(&mut denied_events);
@@ -634,8 +631,7 @@ fn permission_levels_are_isolated_between_sessions() {
     let default_session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut default_events = system.open_session(default_session).unwrap();
-    let default_control = default_events.control();
+    let (default_control, mut default_events) = system.open_session(default_session).unwrap();
     block_on(default_control.append(Message::text("use the default permission"))).unwrap();
     let default_events = drain_until_turn_ended(&mut default_events);
     assert_eq!(
@@ -665,19 +661,21 @@ fn agent_loop_emits_provider_usage_for_cli_consumers() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.append(Message::text("report usage"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
-    assert!(events.contains(&SessionEvent::Usage {
-        usage: ApiUsage {
-            input_tokens: Some(21),
-            output_tokens: Some(4),
-            cache_read_tokens: Some(13),
-            cache_write_tokens: None,
-        },
-    }));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Usage {
+            usage: ApiUsage {
+                input_tokens: Some(21),
+                output_tokens: Some(4),
+                cache_read_tokens: Some(13),
+                cache_write_tokens: None,
+            },
+        }))
+    )));
 }
 
 #[derive(Default)]
@@ -733,18 +731,18 @@ impl ToolSpec for MatrixTool {
 }
 
 impl SyncToolHandler for MatrixTool {
-    fn invoke(&self, call: &ToolInvocation<'_>) -> ToolResult<ToolOutput> {
+    fn invoke(&self, call: &ToolInvocation) -> ToolResult<ToolOutput> {
         TOOL_INVOCATIONS.fetch_add(1, Ordering::SeqCst);
         match self.behavior {
             MatrixToolBehavior::Echo => Ok(ToolOutput {
-                output: format!("tool-output:{}", call.arguments_json()),
+                content: format!("tool-output:{}", call.arguments_json()),
                 ok: true,
             }),
             MatrixToolBehavior::Reject => Err(ToolInvokeError::new(ToolError::InvokeRejected(
                 "denied-by-test".to_string(),
             ))),
             MatrixToolBehavior::OkFalse => Ok(ToolOutput {
-                output: "soft-failed".to_string(),
+                content: "soft-failed".to_string(),
                 ok: false,
             }),
         }
@@ -752,28 +750,44 @@ impl SyncToolHandler for MatrixTool {
 }
 
 fn build_matrix_system(root: &str) -> MatrixAgentSystem {
-    let system = MatrixAgentSystem::new::<StdThread, TokioExecutor>(persistence(root)).unwrap();
+    build_matrix_system_with_tool_groups(root, std::iter::empty())
+}
+
+fn build_matrix_system_with_tool(root: &str, behavior: MatrixToolBehavior) -> MatrixAgentSystem {
+    build_matrix_system_with_tool_groups(
+        root,
+        [ToolGroup::new(
+            "matrix",
+            true,
+            [Tool::from_sync(MatrixTool { behavior })],
+        )],
+    )
+}
+
+fn build_matrix_system_with_tool_groups(
+    root: &str,
+    tool_groups: impl IntoIterator<Item = ToolGroup>,
+) -> MatrixAgentSystem {
+    let system = MatrixAgentSystem::with_tool_groups::<StdThread, TokioExecutor>(
+        persistence(root),
+        tool_groups,
+    )
+    .unwrap();
     system
         .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
         .unwrap();
     system
 }
 
-fn apply_registry_ops(system: &MatrixAgentSystem, operations: &str, behavior: MatrixToolBehavior) {
+fn apply_registry_ops(system: &MatrixAgentSystem, operations: &str) {
     for operation in operations.split('|') {
         match operation {
-            "register" => system
-                .tool_registry()
-                .register_group(ToolGroup::new(
-                    "matrix",
-                    true,
-                    [Tool::from_sync(MatrixTool { behavior })],
-                ))
-                .unwrap(),
+            // Registration is now a construction-time operation.
+            "register" => {}
             "start" => system.start_all().unwrap(),
             "stop" => system.stop_all().unwrap(),
-            "enable" => system.tool_registry().enable("matrix_echo").unwrap(),
-            "disable" => system.tool_registry().disable("matrix_echo").unwrap(),
+            "enable" => system.enable_tool("matrix_echo").unwrap(),
+            "disable" => system.disable_tool("matrix_echo").unwrap(),
             other => panic!("unknown registry op in fixture: {other}"),
         }
     }
@@ -909,7 +923,11 @@ async fn wait_for_agent_response_release() {
 
 async fn wait_for_iteration_started(events: &mut claw_agent::SessionStream) {
     while let Some(event) = events.next().await {
-        if matches!(event, SessionEvent::IterationStarted { .. }) {
+        let event = event.expect("Session stream failed");
+        if matches!(
+            event,
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Started { .. }))
+        ) {
             return;
         }
     }
@@ -921,7 +939,8 @@ async fn wait_for_input_request(
 ) -> (InputRequestId, InputRequestKind, Vec<SessionEvent>) {
     let mut received = Vec::new();
     while let Some(event) = events.next().await {
-        if let SessionEvent::InputRequested { request, kind } = event {
+        let event = event.expect("Session stream failed");
+        if let SessionEvent::Turn(TurnEvent::InputRequested { request, kind }) = event {
             return (request, kind, received);
         }
         received.push(event);
@@ -1088,17 +1107,21 @@ fn assert_reasoning_shape(
 }
 
 fn assert_turn_bracket(events: &[SessionEvent], case: &str) {
-    assert_eq!(
-        events.first(),
-        Some(&SessionEvent::TurnStarted {
-            turn: TurnId(1),
-            origin: TurnOrigin::User,
-        }),
+    assert!(
+        matches!(
+            events.first(),
+            Some(SessionEvent::Turn(TurnEvent::Started {
+                turn: TurnId(1),
+                origin: TurnOrigin::User,
+            }))
+        ),
         "case {case}"
     );
-    assert_eq!(
-        events.last(),
-        Some(&SessionEvent::TurnEnded { turn: TurnId(1) }),
+    assert!(
+        matches!(
+            events.last(),
+            Some(SessionEvent::Turn(TurnEvent::Ended { turn: TurnId(1) }))
+        ),
         "case {case}"
     );
 }
@@ -1107,7 +1130,9 @@ fn iteration_ids(events: &[SessionEvent]) -> Vec<IterationId> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::IterationStarted { iteration } => Some(*iteration),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Started { iteration })) => {
+                Some(*iteration)
+            }
             _ => None,
         })
         .collect()
@@ -1117,7 +1142,9 @@ fn reasoning_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Reasoning(StreamPart::Delta(text)) => Some(text.clone()),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Reasoning(
+                StreamPart::Delta(text),
+            ))) => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -1127,7 +1154,9 @@ fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::ToolCalls(StreamPart::Delta(call)) => Some(call.name.clone()),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::Delta((call, _)),
+            ))) => Some(call.name.clone()),
             _ => None,
         })
         .collect()
@@ -1137,7 +1166,10 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
+            SessionEvent::Turn(
+                TurnEvent::Output(StreamPart::Delta(text))
+                | TurnEvent::Iteration(IterationEvent::Output(StreamPart::Delta(text))),
+            ) => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -1147,7 +1179,8 @@ fn error_messages(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Error { message } => Some(message.clone()),
+            SessionEvent::Error(error) => Some(error.to_string()),
+            SessionEvent::Turn(TurnEvent::Error(error)) => Some(error.to_string()),
             _ => None,
         })
         .collect()

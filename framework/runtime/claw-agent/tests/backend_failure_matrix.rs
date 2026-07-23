@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use claw_agent::{stream::StreamPart, AgentError, AgentSystem, Message, SessionEvent};
+use claw_agent::{
+    stream::StreamPart, AgentError, AgentSystem, IterationEvent, Message, SessionEvent, TurnEvent,
+};
 use claw_interface::{
     Cancel, ClawFile, ClawFs, ClawHttp, ClawTimer, FsError, HttpError, HttpJsonRequest,
     HttpRequestFailure, HttpResponse, HttpResponseFuture, HttpStatusCode, ImmediateTimer, MemFs,
@@ -254,9 +256,9 @@ impl ToolSpec for PersistenceTool {
 }
 
 impl SyncToolHandler for PersistenceTool {
-    fn invoke(&self, call: &ToolInvocation<'_>) -> ToolResult<ToolOutput> {
+    fn invoke(&self, call: &ToolInvocation) -> ToolResult<ToolOutput> {
         Ok(ToolOutput {
-            output: call.arguments_json().to_owned(),
+            content: call.arguments_json().to_owned(),
             ok: true,
         })
     }
@@ -269,16 +271,14 @@ fn fs_read_failure() -> Option<String> {
 }
 
 fn fs_persistence_write_is_deferred() -> Option<String> {
-    let system = build_fs_write_fail_system().unwrap();
-    let registered = system.tool_registry().register_group(ToolGroup::new(
+    let system = build_fs_write_fail_system_with_tool_groups([ToolGroup::new(
         "persistence",
         true,
         [Tool::from_sync(PersistenceTool)],
-    ));
-    registered.unwrap();
+    )])
+    .unwrap();
     system
-        .tool_registry()
-        .disable("persistence_probe")
+        .disable_tool("persistence_probe")
         .err()
         .map(|error| error.to_string())
 }
@@ -342,7 +342,16 @@ fn build_fs_read_fail_system() -> Result<FsReadFailSystem, AgentError> {
 }
 
 fn build_fs_write_fail_system() -> Result<FsWriteFailSystem, AgentError> {
-    let system = FsWriteFailSystem::new::<StdThread, TokioExecutor>(persistence("/fs-write-fail"))?;
+    build_fs_write_fail_system_with_tool_groups(std::iter::empty())
+}
+
+fn build_fs_write_fail_system_with_tool_groups(
+    tool_groups: impl IntoIterator<Item = ToolGroup>,
+) -> Result<FsWriteFailSystem, AgentError> {
+    let system = FsWriteFailSystem::with_tool_groups::<StdThread, TokioExecutor>(
+        persistence("/fs-write-fail"),
+        tool_groups,
+    )?;
     system
         .link_api(llm_config(), claw_agent::ApiUsage::RootAgent, true)
         .unwrap();
@@ -361,16 +370,19 @@ where
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.append(Message::text(input))).unwrap();
     drain_until_turn_ended(&mut events)
 }
 
 fn first_failure_text(events: Vec<SessionEvent>) -> Option<String> {
     events.into_iter().find_map(|event| match event {
-        SessionEvent::Error { message } => Some(message),
-        SessionEvent::Output(StreamPart::Delta(text)) if text.contains("[failed:") => Some(text),
+        SessionEvent::Error(error) => Some(error.to_string()),
+        SessionEvent::Turn(TurnEvent::Error(error)) => Some(error.to_string()),
+        SessionEvent::Turn(
+            TurnEvent::Output(StreamPart::Delta(text))
+            | TurnEvent::Iteration(IterationEvent::Output(StreamPart::Delta(text))),
+        ) if text.contains("[failed:") => Some(text),
         _ => None,
     })
 }
@@ -379,7 +391,10 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
+            SessionEvent::Turn(
+                TurnEvent::Output(StreamPart::Delta(text))
+                | TurnEvent::Iteration(IterationEvent::Output(StreamPart::Delta(text))),
+            ) => Some(text.clone()),
             _ => None,
         })
         .collect()

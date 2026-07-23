@@ -1,3 +1,4 @@
+use core::cell::Cell;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -12,8 +13,8 @@ use futures_lite::{future, StreamExt as _};
 use tracing::Instrument as _;
 
 use crate::agent::{
-    AgentApprovalError, AgentError, AgentEvent, AgentInputRequest, ApprovalDecision, BaseAgent,
-    ToolCallId,
+    Agent, AgentApprovalError, AgentDispatchError, AgentError, AgentEvent, AgentHandle,
+    AgentInputRequest, ApprovalDecision, ToolCallId,
 };
 use crate::session::Message;
 
@@ -23,6 +24,7 @@ pub(super) enum AgentRunItem {
 }
 
 enum RunCommand {
+    Dispatch(Message),
     Interrupt,
     Cancel,
     ResolveApproval {
@@ -31,18 +33,48 @@ enum RunCommand {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunActivity {
+    Running,
+    Idle,
+    Closed,
+}
+
 #[derive(Clone)]
 pub(crate) struct AgentRunControl {
     commands: Sender<RunCommand>,
+    activity: Rc<Cell<RunActivity>>,
     awaiting_approval: Rc<RefCell<Option<ToolCallId>>>,
 }
 
 impl AgentRunControl {
+    pub(crate) fn dispatch(&self, message: Message) -> Result<(), AgentDispatchError> {
+        match self.activity.get() {
+            RunActivity::Running => return Err(AgentDispatchError::Busy),
+            RunActivity::Closed => return Err(AgentDispatchError::Closed),
+            RunActivity::Idle => self.activity.set(RunActivity::Running),
+        }
+        if self
+            .commands
+            .try_send(RunCommand::Dispatch(message))
+            .is_err()
+        {
+            self.activity.set(RunActivity::Closed);
+            return Err(AgentDispatchError::Closed);
+        }
+        Ok(())
+    }
+
     pub(crate) fn interrupt(&self) {
-        let _ = self.commands.try_send(RunCommand::Interrupt);
+        if self.activity.get() == RunActivity::Running {
+            let _ = self.commands.try_send(RunCommand::Interrupt);
+        }
     }
 
     pub(crate) fn cancel(&self) {
+        if self.activity.replace(RunActivity::Closed) == RunActivity::Closed {
+            return;
+        }
         let _ = self.commands.try_send(RunCommand::Cancel);
     }
 
@@ -77,15 +109,15 @@ struct ProgressEnvelope {
     resume: Sender<()>,
 }
 
-type AgentRunFuture<Http, Timer> = Pin<Box<dyn Future<Output = BaseAgent<Http, Timer>>>>;
+type AgentRunFuture<Http, Timer> = Pin<Box<dyn Future<Output = Agent<Http, Timer>>>>;
 
-/// Temporary scheduler adapter around the self-contained BaseAgent stream.
+/// Scheduler-private polling adapter around the self-contained Agent stream.
 pub(super) struct AgentRun<Http: ClawHttp, Timer: ClawTimer> {
     control: AgentRunControl,
     progress: Pin<Box<Receiver<ProgressEnvelope>>>,
     resume: Option<Sender<()>>,
     future: Option<AgentRunFuture<Http, Timer>>,
-    agent: Option<BaseAgent<Http, Timer>>,
+    agent: Option<Agent<Http, Timer>>,
     returned: bool,
 }
 
@@ -96,16 +128,14 @@ where
     Http: ClawHttp + StreamingHttp + 'static,
     Timer: ClawTimer + 'static,
 {
-    pub(super) fn start(
-        agent: BaseAgent<Http, Timer>,
-        message: Message,
-        span: tracing::Span,
-    ) -> Self {
+    pub(super) fn start(agent: Agent<Http, Timer>, message: Message, span: tracing::Span) -> Self {
         let (progress_sender, progress_receiver) = async_channel::bounded(1);
         let (command_sender, command_receiver) = async_channel::unbounded();
+        let activity = Rc::new(Cell::new(RunActivity::Running));
         let awaiting_approval = Rc::new(RefCell::new(None));
         let control = AgentRunControl {
             commands: command_sender,
+            activity: Rc::clone(&activity),
             awaiting_approval: Rc::clone(&awaiting_approval),
         };
         let future = Box::pin(
@@ -114,6 +144,7 @@ where
                 message,
                 progress_sender,
                 command_receiver,
+                activity,
                 awaiting_approval,
             )
             .instrument(span),
@@ -135,10 +166,10 @@ where
     pub(super) fn poll_event(&mut self, context: &mut Context<'_>) -> Poll<AgentRunItem> {
         Pin::new(self)
             .poll_next(context)
-            .map(|event| event.expect("AgentRun ends after returning its BaseAgent"))
+            .map(|event| event.expect("AgentRun ends after returning its Agent"))
     }
 
-    pub(super) fn take_completed_agent(&mut self) -> Option<BaseAgent<Http, Timer>> {
+    pub(super) fn take_completed_agent(&mut self) -> Option<Agent<Http, Timer>> {
         self.returned.then(|| self.agent.take()).flatten()
     }
 
@@ -188,19 +219,18 @@ where
 }
 
 async fn drive_agent<Http, Timer>(
-    mut agent: BaseAgent<Http, Timer>,
+    mut agent: Agent<Http, Timer>,
     message: Message,
     progress: Sender<ProgressEnvelope>,
     commands: Receiver<RunCommand>,
+    activity: Rc<Cell<RunActivity>>,
     awaiting_approval: Rc<RefCell<Option<ToolCallId>>>,
-) -> BaseAgent<Http, Timer>
+) -> Agent<Http, Timer>
 where
     Http: ClawHttp + StreamingHttp + 'static,
     Timer: ClawTimer + 'static,
 {
-    let mut stream = agent
-        .submit(message)
-        .expect("scheduler only submits a stopped BaseAgent");
+    let (mut stream, handle): (_, AgentHandle) = agent.submit(message);
 
     loop {
         enum Wake {
@@ -214,32 +244,51 @@ where
         .await;
 
         match wake {
-            Wake::Command(Some(RunCommand::Interrupt)) => stream.interrupt(),
-            Wake::Command(Some(RunCommand::Cancel)) => stream.cancel(),
+            Wake::Command(Some(RunCommand::Dispatch(message))) => {
+                if handle.dispatch(message).is_err() {
+                    activity.set(RunActivity::Closed);
+                    handle.cancel();
+                    break;
+                }
+            }
+            Wake::Command(Some(RunCommand::Interrupt)) => handle.interrupt(),
+            Wake::Command(Some(RunCommand::Cancel)) => handle.cancel(),
             Wake::Command(Some(RunCommand::ResolveApproval {
                 tool_call_id,
                 decision,
             })) => {
-                let _ = stream.resolve_approval(tool_call_id, decision);
+                let _ = handle.resolve_approval(tool_call_id, decision);
             }
-            Wake::Command(None) => stream.cancel(),
+            Wake::Command(None) => handle.cancel(),
             Wake::Event(Some(item)) => {
-                let pending = match &item {
+                match &item {
+                    Ok(AgentEvent::TurnStarted { .. }) => {
+                        activity.set(RunActivity::Running);
+                    }
                     Ok(AgentEvent::InputRequired(AgentInputRequest::Approval {
                         tool_call_id,
                         ..
-                    })) => Some(*tool_call_id),
-                    _ => None,
-                };
-                *awaiting_approval.borrow_mut() = pending;
-                let terminal = matches!(&item, Ok(AgentEvent::Finished(_)) | Err(_));
+                    })) => {
+                        *awaiting_approval.borrow_mut() = Some(*tool_call_id);
+                    }
+                    Ok(AgentEvent::TurnEnded { .. }) => {
+                        awaiting_approval.borrow_mut().take();
+                        activity.set(RunActivity::Idle);
+                    }
+                    Err(_) => {
+                        awaiting_approval.borrow_mut().take();
+                        activity.set(RunActivity::Closed);
+                    }
+                    _ => {}
+                }
+                let terminal = item.is_err();
                 let (resume, resumed) = async_channel::bounded(1);
                 if progress
                     .send(ProgressEnvelope { item, resume })
                     .await
                     .is_err()
                 {
-                    stream.cancel();
+                    handle.cancel();
                     break;
                 }
                 let _ = resumed.recv().await;
@@ -248,10 +297,14 @@ where
                     break;
                 }
             }
-            Wake::Event(None) => break,
+            Wake::Event(None) => {
+                activity.set(RunActivity::Closed);
+                break;
+            }
         }
     }
 
     drop(stream);
+    activity.set(RunActivity::Closed);
     agent
 }

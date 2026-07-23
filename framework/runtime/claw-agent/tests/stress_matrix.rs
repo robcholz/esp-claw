@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use claw_agent::{
-    stream::StreamPart, AgentSystem, Message, SessionControlError, SessionEvent, SessionId,
-    SessionStream,
+    stream::StreamPart, AgentSystem, IterationEvent, Message, SessionControlError, SessionEvent,
+    SessionId, SessionStream, TurnEvent,
 };
 use claw_interface::{
     Cancel, ClawFs, ClawHttp, DiskFs, HttpError, HttpJsonRequest, HttpResponse, HttpResponseFuture,
@@ -139,8 +139,7 @@ fn async_csv_control_storm_on_cloned_controls_finishes_and_accepts_next_submit()
         let session = system
             .new_session(claw_agent::SessionPersistence::Persistent)
             .unwrap();
-        let mut events = system.open_session(session).unwrap();
-        let control = events.control();
+        let (control, mut events) = system.open_session(session).unwrap();
 
         block_on(control.append(Message::text(format!("storm start {case}")))).unwrap();
         wait_for_yielding_http(case);
@@ -154,7 +153,7 @@ fn async_csv_control_storm_on_cloned_controls_finishes_and_accepts_next_submit()
         assert!(
             first_events
                 .iter()
-                .any(|event| matches!(event, SessionEvent::TurnEnded { .. })),
+                .any(|event| matches!(event, SessionEvent::Turn(TurnEvent::Ended { .. }))),
             "case {case}: first storm turn did not end: {first_events:?}"
         );
         assert!(
@@ -193,15 +192,15 @@ fn global_scheduler_interleaves_ready_agents_across_sessions() {
     let session_b = system
         .new_session(claw_agent::SessionPersistence::Ephemeral)
         .unwrap();
-    let mut events_a = system.open_session(session_a).unwrap();
-    let mut events_b = system.open_session(session_b).unwrap();
+    let (control_a, mut events_a) = system.open_session(session_a).unwrap();
+    let (control_b, mut events_b) = system.open_session(session_b).unwrap();
 
     block_on(async {
-        events_a
+        control_a
             .append(Message::text("fair-agent-a"))
             .await
             .unwrap();
-        events_b
+        control_b
             .append(Message::text("fair-agent-b"))
             .await
             .unwrap();
@@ -391,8 +390,7 @@ where
     for session in &sessions {
         if reopen_each_turn {
             for turn in 0..turns_per_session {
-                let mut events = system.open_session(*session);
-                let control = events.control();
+                let (control, mut events) = system.open_session(*session);
                 block_on(control.append(Message::text(format!(
                     "{case} session {session} turn {turn}"
                 ))))
@@ -405,12 +403,11 @@ where
                         .expect("stress expected output"),
                 );
                 expected_index = expected_index.saturating_add(1);
-                block_on(control.close_session()).unwrap();
+                block_on(control.close()).unwrap();
                 assert_closed(&mut events);
             }
         } else {
-            let mut events = system.open_session(*session);
-            let control = events.control();
+            let (control, mut events) = system.open_session(*session);
             for turn in 0..turns_per_session {
                 block_on(control.append(Message::text(format!(
                     "{case} session {session} turn {turn}"
@@ -437,7 +434,7 @@ where
 
 trait DriveSystem {
     fn new_session(&self) -> SessionId;
-    fn open_session(&self, session: SessionId) -> SessionStream;
+    fn open_session(&self, session: SessionId) -> (claw_agent::SessionControl, SessionStream);
 }
 
 impl DriveSystem for MemStressSystem {
@@ -446,7 +443,7 @@ impl DriveSystem for MemStressSystem {
             .unwrap()
     }
 
-    fn open_session(&self, session: SessionId) -> SessionStream {
+    fn open_session(&self, session: SessionId) -> (claw_agent::SessionControl, SessionStream) {
         self.open_session(session).unwrap()
     }
 }
@@ -457,7 +454,7 @@ impl DriveSystem for DiskStressSystem {
             .unwrap()
     }
 
-    fn open_session(&self, session: SessionId) -> SessionStream {
+    fn open_session(&self, session: SessionId) -> (claw_agent::SessionControl, SessionStream) {
         self.open_session(session).unwrap()
     }
 }
@@ -501,7 +498,7 @@ fn assert_turn_output(case: &str, events: &mut SessionStream, expected: &str) {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, SessionEvent::TurnEnded { .. })),
+            .any(|event| matches!(event, SessionEvent::Turn(TurnEvent::Ended { .. }))),
         "case {case}: missing TurnEnded: {events:?}"
     );
     assert_eq!(
@@ -554,14 +551,15 @@ fn assert_sorted_unique(sessions: &[SessionId], case: &str) {
 
 fn assert_closed(events: &mut SessionStream) {
     let events = drain_until_closed(events);
-    assert_eq!(events.last(), Some(&SessionEvent::Closed));
+    assert!(matches!(events.last(), Some(SessionEvent::Closed(_))));
 }
 
 fn drain_until_closed(events: &mut SessionStream) -> Vec<SessionEvent> {
     block_on(async move {
         let mut collected = Vec::new();
         while let Some(event) = events.next().await {
-            let closed = event == SessionEvent::Closed;
+            let event = event.expect("Session stream failed");
+            let closed = matches!(event, SessionEvent::Closed(_));
             collected.push(event);
             if closed {
                 break;
@@ -575,7 +573,10 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
+            SessionEvent::Turn(
+                TurnEvent::Output(StreamPart::Delta(text))
+                | TurnEvent::Iteration(IterationEvent::Output(StreamPart::Delta(text))),
+            ) => Some(text.clone()),
             _ => None,
         })
         .collect()

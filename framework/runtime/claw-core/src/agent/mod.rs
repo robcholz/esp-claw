@@ -4,22 +4,23 @@
 //! and construction. Graphs, child lifecycles, and subagent tools belong to
 //! Multiagent and enter here only as ordinary injected tool groups.
 
+mod agent;
 pub(crate) mod baked;
 mod base_agent;
 mod context_adapters;
 mod manager;
-mod tools;
+mod stream;
+pub(crate) mod tools;
 
+pub(crate) use agent::Agent;
 pub(crate) use baked::AgentKind;
-pub use base_agent::IterationId;
+pub(in crate::agent) use base_agent::BaseAgentState;
+pub use base_agent::{AgentApprovalError, AgentError, IterationId, IterationLoopError, ToolCallId};
 pub(crate) use base_agent::{
-    AgentApprovalError, AgentCompletion, AgentError, AgentEvent, AgentInputRequest, AgentOutcome,
-    AgentState, ApprovalDecision, BaseAgent, IterationEvent, ToolCallId,
+    AgentCompletion, AgentInputRequest, AgentIterationEvent, AgentOutcome, ApprovalDecision,
 };
 pub use context_adapters::ReasoningEffort;
 pub(crate) use context_adapters::ReasoningEffortHandle;
-pub use manager::AgentId;
-pub(crate) use manager::{
-    AdditionalAgentState, AgentCreateError, AgentIdAllocator, AgentManager, AgentManagerError,
-    PersistenceConfig,
-};
+pub use manager::{AgentCreateError, AgentId};
+pub(crate) use manager::{AgentIdAllocator, AgentManager, AgentManagerError, PersistenceConfig};
+pub(crate) use stream::{AgentDispatchError, AgentEvent, AgentHandle, AgentTurnOrigin};

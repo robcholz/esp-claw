@@ -1,51 +1,53 @@
 //! The `plan` tool group owned by [`AgentModeContextAdapter`](super::AgentModeContextAdapter).
 
-use std::sync::Arc;
-
 use claw_permission::{Action, RiskClass};
+use claw_persistence::DurableState;
 use claw_tool::{
     tool_metadata, SyncToolHandler, Tool, ToolError, ToolGroup, ToolInvocation, ToolInvokeError,
     ToolOutput, ToolSpec,
 };
 
+use super::AgentMode;
 use crate::agent::base_agent::{AgentEffect, AgentEffectEmitter};
-use crate::agent::tools::optional_string_argument;
-
-use super::{lock_mode, AgentModeState, SharedAgentMode};
+use crate::agent::tools::helper::{non_blank_argument, optional_string_argument};
+use crate::agent::BaseAgentState;
 
 const DEFAULT_CANCEL_MESSAGE: &str = "Planning cancelled.";
 
-pub(super) fn plan_tools(mode: SharedAgentMode, effects: AgentEffectEmitter) -> ToolGroup {
+pub(super) fn plan_tools(
+    state: DurableState<BaseAgentState>,
+    effects: AgentEffectEmitter,
+) -> ToolGroup {
     ToolGroup::new(
         "plan",
         true,
         [
             Tool::from_sync(EnterPlanModeTool {
-                mode: Arc::clone(&mode),
+                state: state.clone(),
             }),
             Tool::from_sync(RequestClarificationTool {
                 effects: effects.clone(),
             }),
-            Tool::from_sync(ExitPlanModeTool { mode, effects }),
+            Tool::from_sync(ExitPlanModeTool { state, effects }),
         ],
     )
 }
 
 pub(super) struct EnterPlanModeTool {
-    mode: SharedAgentMode,
+    state: DurableState<BaseAgentState>,
 }
 
 impl ToolSpec for EnterPlanModeTool {
     tool_metadata!("plan_enter");
 
-    fn classify(&self, _call: &ToolInvocation<'_>) -> Action {
+    fn classify(&self, _call: &ToolInvocation) -> Action {
         Action::new(self.name(), RiskClass::Safe)
     }
 }
 
 impl SyncToolHandler for EnterPlanModeTool {
-    fn invoke(&self, _call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
-        *lock_mode(&self.mode) = AgentModeState::Plan;
+    fn invoke(&self, _call: &ToolInvocation) -> Result<ToolOutput, ToolInvokeError> {
+        self.state.get_mut().set_mode(AgentMode::Plan);
         Ok(success("Plan Mode entered."))
     }
 }
@@ -57,50 +59,52 @@ pub(super) struct RequestClarificationTool {
 impl ToolSpec for RequestClarificationTool {
     tool_metadata!("plan_clarify");
 
-    fn classify(&self, _call: &ToolInvocation<'_>) -> Action {
+    fn classify(&self, _call: &ToolInvocation) -> Action {
         Action::new(self.name(), RiskClass::Safe)
     }
 }
 
 impl SyncToolHandler for RequestClarificationTool {
-    fn invoke(&self, call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
-        let question = required_string_argument(call, "question")?;
+    fn invoke(&self, call: &ToolInvocation) -> Result<ToolOutput, ToolInvokeError> {
+        let args = call.arguments_value()?;
+        let question = non_blank_argument(&args, "question")?;
         self.effects.emit(AgentEffect::Yield { message: question });
         Ok(success("Clarification presented to the user."))
     }
 }
 
 pub(super) struct ExitPlanModeTool {
-    mode: SharedAgentMode,
+    state: DurableState<BaseAgentState>,
     effects: AgentEffectEmitter,
 }
 
 impl ToolSpec for ExitPlanModeTool {
     tool_metadata!("plan_exit");
 
-    fn classify(&self, _call: &ToolInvocation<'_>) -> Action {
+    fn classify(&self, _call: &ToolInvocation) -> Action {
         Action::new(self.name(), RiskClass::Safe)
     }
 }
 
 impl SyncToolHandler for ExitPlanModeTool {
-    fn invoke(&self, call: &ToolInvocation<'_>) -> Result<ToolOutput, ToolInvokeError> {
-        let outcome = required_string_argument(call, "outcome")?;
+    fn invoke(&self, call: &ToolInvocation) -> Result<ToolOutput, ToolInvokeError> {
+        let args = call.arguments_value()?;
+        let outcome = non_blank_argument(&args, "outcome")?;
         let output = match outcome.as_str() {
             "execute" => {
                 // The approved plan remains in this tool call's transcript
                 // arguments; the adapter only changes the next context frame.
-                let _plan = required_string_argument(call, "plan")?;
+                let _plan = non_blank_argument(&args, "plan")?;
                 "Plan Mode exited. Begin executing the approved plan."
             }
             "cancel" => {
-                if optional_string_argument(call.arguments_json(), "plan")?.is_some() {
+                if optional_string_argument(&args, "plan")?.is_some() {
                     return Err(ToolError::InvalidArguments(
                         "'plan' must be omitted when 'outcome' is 'cancel'".into(),
                     )
                     .into());
                 }
-                let message = optional_non_empty_string_argument(call, "message")?
+                let message = optional_non_empty_string_argument(&args, "message")?
                     .unwrap_or_else(|| DEFAULT_CANCEL_MESSAGE.to_owned());
                 self.effects.emit(AgentEffect::Yield { message });
                 "Plan Mode cancelled."
@@ -112,30 +116,16 @@ impl SyncToolHandler for ExitPlanModeTool {
                 .into());
             }
         };
-        *lock_mode(&self.mode) = AgentModeState::Normal;
+        self.state.get_mut().set_mode(AgentMode::Normal);
         Ok(success(output))
     }
 }
 
-fn required_string_argument(
-    call: &ToolInvocation<'_>,
-    key: &str,
-) -> Result<String, ToolInvokeError> {
-    let Some(value) = optional_string_argument(call.arguments_json(), key)? else {
-        return Err(ToolError::InvalidArguments(format!("'{key}' is required")).into());
-    };
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(ToolError::InvalidArguments(format!("'{key}' is required")).into());
-    }
-    Ok(value.to_owned())
-}
-
 fn optional_non_empty_string_argument(
-    call: &ToolInvocation<'_>,
+    args: &serde_json::Value,
     key: &str,
 ) -> Result<Option<String>, ToolInvokeError> {
-    optional_string_argument(call.arguments_json(), key)?
+    optional_string_argument(args, key)?
         .map(|value| {
             let value = value.trim();
             if value.is_empty() {
@@ -149,39 +139,45 @@ fn optional_non_empty_string_argument(
 
 fn success(output: &str) -> ToolOutput {
     ToolOutput {
-        output: output.to_owned(),
+        content: output.to_owned(),
         ok: true,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
+    use claw_persistence::DurableState;
     use claw_tool::{SyncToolHandler, ToolInvocation};
 
     use super::{
-        AgentEffect, AgentModeState, EnterPlanModeTool, ExitPlanModeTool, RequestClarificationTool,
+        AgentEffect, AgentMode, EnterPlanModeTool, ExitPlanModeTool, RequestClarificationTool,
     };
     use crate::agent::base_agent::agent_effect_channel;
+    use crate::agent::{AgentKind, BaseAgentState};
 
-    fn invocation<'a>(name: &'a str, arguments_json: &'a str) -> ToolInvocation<'a> {
+    fn invocation<'a>(name: &'a str, arguments_json: &'a str) -> ToolInvocation {
         ToolInvocation::try_new(Some("call-test"), name, arguments_json).expect("valid invocation")
     }
 
+    fn state(mode: AgentMode) -> DurableState<BaseAgentState> {
+        let state = DurableState::new(BaseAgentState::new(&AgentKind::from_static("worker")));
+        state.get_mut().set_mode(mode);
+        state
+    }
+
     #[test]
-    fn enter_and_execute_exit_mutate_only_adapter_mode() {
-        let mode = Arc::new(Mutex::new(AgentModeState::Normal));
+    fn enter_and_execute_exit_mutate_agent_mode() {
+        let state = state(AgentMode::Normal);
         EnterPlanModeTool {
-            mode: Arc::clone(&mode),
+            state: state.clone(),
         }
         .invoke(&invocation("plan_enter", "{}"))
         .expect("enter succeeds");
-        assert_eq!(*mode.lock().expect("mode lock"), AgentModeState::Plan);
+        assert_eq!(state.get().mode(), AgentMode::Plan);
 
         let (effects, _inbox) = agent_effect_channel();
         ExitPlanModeTool {
-            mode: Arc::clone(&mode),
+            state: state.clone(),
             effects,
         }
         .invoke(&invocation(
@@ -189,7 +185,7 @@ mod tests {
             r#"{"outcome":"execute","plan":"ship it"}"#,
         ))
         .expect("exit succeeds");
-        assert_eq!(*mode.lock().expect("mode lock"), AgentModeState::Normal);
+        assert_eq!(state.get().mode(), AgentMode::Normal);
     }
 
     #[test]
@@ -213,10 +209,10 @@ mod tests {
 
     #[test]
     fn cancel_exit_resets_mode_and_emits_generic_yield() {
-        let mode = Arc::new(Mutex::new(AgentModeState::Plan));
+        let state = state(AgentMode::Plan);
         let (effects, mut inbox) = agent_effect_channel();
         ExitPlanModeTool {
-            mode: Arc::clone(&mode),
+            state: state.clone(),
             effects,
         }
         .invoke(&invocation(
@@ -225,7 +221,7 @@ mod tests {
         ))
         .expect("cancel succeeds");
 
-        assert_eq!(*mode.lock().expect("mode lock"), AgentModeState::Normal);
+        assert_eq!(state.get().mode(), AgentMode::Normal);
         let drained = inbox.drain();
         assert_eq!(
             drained,

@@ -1,12 +1,11 @@
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use claw_api::{ChatRequest, ChatStreamEvent, ToolCall};
 use claw_interface::http::StreamingHttp;
 use claw_interface::{Cancel, ClawHttp, ClawTimer};
-use claw_tool::{ToolExecution, ToolExecutor, ToolInvocation, ToolSetHandle};
+use claw_tool::{
+    ToolDetachHandle, ToolInvocation, ToolJoinHandle, ToolOutput, ToolRunner, ToolSetHandle,
+};
 use claw_utils::stream::StreamPart;
 use futures_lite::{future, StreamExt};
 use tracing::Instrument as _;
@@ -19,12 +18,20 @@ use super::{
 
 struct ScheduledCall {
     id: ToolCallId,
-    call: ToolCall,
+    invocation: ToolInvocation,
 }
 
 impl ScheduledCall {
     fn approval_call(&self) -> ToolCall {
-        self.call.clone()
+        self.tool_call()
+    }
+
+    fn tool_call(&self) -> ToolCall {
+        ToolCall {
+            id: self.invocation.id().unwrap_or_default().to_owned(),
+            name: self.invocation.name().to_owned(),
+            arguments_json: self.invocation.arguments_json().to_owned(),
+        }
     }
 }
 
@@ -36,32 +43,20 @@ struct PendingApproval<'a> {
     announced: bool,
 }
 
-type ToolRunOutput = Result<(ToolCallId, String, ToolExecution), IterationLoopError>;
-type ToolRunFuture<'a> = Pin<Box<dyn Future<Output = ToolRunOutput> + 'a>>;
-
-struct ToolRuns<'a> {
-    futures: Vec<ToolRunFuture<'a>>,
-    cursor: usize,
-}
-
-struct ToolCallBatch {
-    order: Vec<ToolCallId>,
-    results: BTreeMap<ToolCallId, (String, ToolExecution)>,
-}
-
 enum ToolBatchUpdate {
     Permission(ToolPermission),
-    Execution(ToolRunOutput),
+    Execution(Option<(ToolInvocation, ToolOutput)>),
 }
 
 struct ToolPhase<'a> {
     tools: &'a ToolSetHandle<'a>,
-    batch: Option<ToolCallBatch>,
-    runs: ToolRuns<'a>,
+    joined: Option<ToolJoinHandle>,
+    detached: VecDeque<ToolDetachHandle>,
     pending: VecDeque<PendingApproval<'a>>,
     active_permission: Option<PendingApproval<'a>>,
-    ready_results: VecDeque<(String, ToolExecution)>,
-    finished: bool,
+    ready_results: VecDeque<(ToolCall, ToolOutput)>,
+    remaining_results: usize,
+    results_ended: bool,
 }
 
 impl<'a, H, Timer, P> IterationLoop<'a, H, Timer, P>
@@ -74,7 +69,7 @@ where
     ///
     /// A successful iteration ends at `None`; failures are yielded as `Err`.
     /// Code after each `yield` cannot run until the owner polls again, making
-    /// `BeforeToolCalls` a natural execution boundary without a channel bridge.
+    /// `BeforeToolCalls` a natural pre-execution boundary.
     pub(crate) fn run(
         self,
         step: LlmStep<'a>,
@@ -126,15 +121,16 @@ where
                     .instrument(chat_span.clone())
                     .await;
                 match next {
-                    Some(Ok(event)) => {
-                        // The owner needs the event now and the tool phase needs
-                        // the complete call later. This is the one unavoidable
-                        // ToolCall copy with the current by-value event API.
-                        if let ChatStreamEvent::ToolCalls(StreamPart::Delta(call)) = &event {
-                            tool_calls.push(call.clone());
-                        }
-                        yield IterationLoopEvent::Iteration(IterationEvent::Llm(event));
+                    Some(Ok(ChatStreamEvent::Reasoning(part))) => {
+                        yield IterationLoopEvent::Iteration(IterationEvent::Reasoning(part));
                     }
+                    Some(Ok(ChatStreamEvent::Output(part))) => {
+                        yield IterationLoopEvent::Iteration(IterationEvent::Output(part));
+                    }
+                    Some(Ok(ChatStreamEvent::ToolCalls(StreamPart::Delta(call)))) => {
+                        tool_calls.push(call);
+                    }
+                    Some(Ok(ChatStreamEvent::ToolCalls(StreamPart::End))) => {}
                     Some(Err(error)) if loop_.control.is_cancelled() || error.is_aborted() => {
                         tracing::warn!(name: "cancelled", checkpoint = "in_llm_http_abort");
                         yield IterationLoopEvent::Cancelled;
@@ -154,6 +150,7 @@ where
                 return;
             }
             if tool_calls.is_empty() {
+                yield IterationLoopEvent::Iteration(IterationEvent::ToolResult(StreamPart::End));
                 return;
             }
 
@@ -197,14 +194,14 @@ impl<'a> ToolPhase<'a> {
             }
         }
 
-        let mut batch = ToolCallBatch::new(tool_calls.len());
+        let remaining_results = tool_calls.len();
         let mut tool_call_ids = ToolCallIdAllocator::new();
-        let mut runs = ToolRuns::new();
+        let mut allowed = Vec::new();
         let mut pending = VecDeque::new();
+        let mut ready_results = VecDeque::new();
 
         for tool_call in tool_calls {
             let id = tool_call_ids.next();
-            batch.order.push(id);
             let invocation = match ToolInvocation::try_new(
                 Some(&tool_call.id),
                 &tool_call.name,
@@ -212,51 +209,43 @@ impl<'a> ToolPhase<'a> {
             ) {
                 Ok(invocation) => invocation,
                 Err(error) => {
-                    batch.collect(
-                        id,
-                        tool_call.id,
-                        ToolExecution {
+                    ready_results.push_back((
+                        tool_call,
+                        ToolOutput {
                             content: error.to_string(),
                             ok: false,
                         },
-                    );
+                    ));
                     continue;
                 }
             };
             let action = match tools.classify(&invocation) {
                 Ok(action) => action,
                 Err(error) => {
-                    batch.collect(
-                        id,
-                        tool_call.id,
-                        ToolExecution {
+                    ready_results.push_back((
+                        tool_call,
+                        ToolOutput {
                             content: error.to_string(),
                             ok: false,
                         },
-                    );
+                    ));
                     continue;
                 }
             };
-            let scheduled = ScheduledCall {
-                id,
-                call: tool_call,
-            };
+            let scheduled = ScheduledCall { id, invocation };
 
             match permission.authorize(ToolPermissionRequest {
                 tool_call_id: id,
                 action: &action,
             }) {
-                ToolAuthorization::Allow => {
-                    runs.push(execute_scheduled_call(tools, scheduled));
-                }
-                ToolAuthorization::Deny(reason) => batch.collect(
-                    id,
-                    scheduled.call.id,
-                    ToolExecution {
+                ToolAuthorization::Allow => allowed.push(scheduled),
+                ToolAuthorization::Deny(reason) => ready_results.push_back((
+                    scheduled.tool_call(),
+                    ToolOutput {
                         content: reason,
                         ok: false,
                     },
-                ),
+                )),
                 ToolAuthorization::Pending {
                     reason,
                     activate,
@@ -270,15 +259,17 @@ impl<'a> ToolPhase<'a> {
                 }),
             }
         }
+        let (joined, detached) = dispatch_scheduled_calls(tools, allowed);
 
         Ok(Self {
             tools,
-            batch: Some(batch),
-            runs,
+            joined,
+            detached: detached.into_iter().collect(),
             pending,
             active_permission: None,
-            ready_results: VecDeque::new(),
-            finished: false,
+            ready_results,
+            remaining_results,
+            results_ended: false,
         })
     }
 
@@ -287,17 +278,23 @@ impl<'a> ToolPhase<'a> {
         control: &super::super::stream::RunControl,
     ) -> Result<Option<IterationLoopEvent>, IterationLoopError> {
         loop {
-            if let Some((tool_call_id, execution)) = self.ready_results.pop_front() {
-                return Ok(Some(IterationLoopEvent::ToolResult {
-                    tool_call_id,
-                    execution,
-                }));
+            if let Some(detached) = self.detached.pop_front() {
+                return Ok(Some(IterationLoopEvent::Detached(detached)));
             }
-            if self.finished {
+            if let Some((call, output)) = self.ready_results.pop_front() {
+                return self.tool_result(call, output).map(Some);
+            }
+            if self.results_ended {
                 return Ok(None);
             }
+            if self.remaining_results == 0 {
+                self.results_ended = true;
+                return Ok(Some(IterationLoopEvent::Iteration(
+                    IterationEvent::ToolResult(StreamPart::End),
+                )));
+            }
             if control.is_cancelled() {
-                self.finished = true;
+                self.results_ended = true;
                 return Ok(Some(IterationLoopEvent::Cancelled));
             }
 
@@ -318,39 +315,31 @@ impl<'a> ToolPhase<'a> {
                 }
             }
 
-            if self.active_permission.is_none() && self.runs.is_empty() {
-                let batch = self
-                    .batch
-                    .take()
-                    .ok_or(IterationLoopError::IncompleteToolBatch)?;
-                if !batch.is_complete() {
-                    return Err(IterationLoopError::IncompleteToolBatch);
-                }
-                self.ready_results = batch.into_results();
-                self.finished = true;
-                continue;
+            if self.active_permission.is_none() && self.joined.is_none() {
+                return Err(IterationLoopError::IncompleteToolBatch);
             }
 
-            let update = match self.active_permission.as_mut() {
-                Some(waiting) if !self.runs.is_empty() => {
+            let update = match (self.active_permission.as_mut(), self.joined.as_mut()) {
+                (Some(waiting), Some(joined)) => {
                     future::or(
                         async { ToolBatchUpdate::Permission(waiting.permission.as_mut().await) },
-                        async { ToolBatchUpdate::Execution(self.runs.next().await) },
+                        async { ToolBatchUpdate::Execution(joined.next().await) },
                     )
                     .await
                 }
-                Some(waiting) => ToolBatchUpdate::Permission(waiting.permission.as_mut().await),
-                None => ToolBatchUpdate::Execution(self.runs.next().await),
+                (Some(waiting), None) => {
+                    ToolBatchUpdate::Permission(waiting.permission.as_mut().await)
+                }
+                (None, Some(joined)) => ToolBatchUpdate::Execution(joined.next().await),
+                (None, None) => return Err(IterationLoopError::IncompleteToolBatch),
             };
 
             match update {
-                ToolBatchUpdate::Execution(result) => {
-                    let (id, provider_id, result) = result?;
-                    self.batch
-                        .as_mut()
-                        .ok_or(IterationLoopError::IncompleteToolBatch)?
-                        .collect(id, provider_id, result);
+                ToolBatchUpdate::Execution(Some(result)) => {
+                    let (call, output) = tool_result_parts(result);
+                    return self.tool_result(call, output).map(Some);
                 }
+                ToolBatchUpdate::Execution(None) => self.joined = None,
                 ToolBatchUpdate::Permission(decision) => {
                     let waiting = self
                         .active_permission
@@ -358,29 +347,28 @@ impl<'a> ToolPhase<'a> {
                         .ok_or(IterationLoopError::IncompleteToolBatch)?;
                     match decision {
                         ToolPermission::Allow => {
-                            self.runs
-                                .push(execute_scheduled_call(self.tools, waiting.call));
+                            let (joined, detached) =
+                                dispatch_scheduled_calls(self.tools, vec![waiting.call]);
+                            self.merge_joined(joined);
+                            self.detached.extend(detached);
                         }
                         ToolPermission::Deny(reason) => {
-                            let id = waiting.call.id;
-                            self.batch
-                                .as_mut()
-                                .ok_or(IterationLoopError::IncompleteToolBatch)?
-                                .collect(
-                                    id,
-                                    waiting.call.call.id,
-                                    ToolExecution {
+                            return self
+                                .tool_result(
+                                    waiting.call.tool_call(),
+                                    ToolOutput {
                                         content: reason,
                                         ok: false,
                                     },
-                                );
+                                )
+                                .map(Some);
                         }
                         ToolPermission::Interrupted => {
-                            self.finished = true;
+                            self.results_ended = true;
                             return Ok(Some(IterationLoopEvent::Interrupted));
                         }
                         ToolPermission::Cancelled => {
-                            self.finished = true;
+                            self.results_ended = true;
                             return Ok(Some(IterationLoopEvent::Cancelled));
                         }
                     }
@@ -388,116 +376,56 @@ impl<'a> ToolPhase<'a> {
             }
         }
     }
-}
 
-impl ToolCallBatch {
-    fn new(capacity: usize) -> Self {
-        Self {
-            order: Vec::with_capacity(capacity),
-            results: BTreeMap::new(),
-        }
+    fn tool_result(
+        &mut self,
+        call: ToolCall,
+        output: ToolOutput,
+    ) -> Result<IterationLoopEvent, IterationLoopError> {
+        self.remaining_results = self
+            .remaining_results
+            .checked_sub(1)
+            .ok_or(IterationLoopError::IncompleteToolBatch)?;
+        Ok(IterationLoopEvent::Iteration(IterationEvent::ToolResult(
+            StreamPart::Delta((call, output)),
+        )))
     }
 
-    fn collect(&mut self, id: ToolCallId, provider_id: String, execution: ToolExecution) {
-        let previous = self.results.insert(id, (provider_id, execution));
-        debug_assert!(previous.is_none());
-    }
-
-    fn is_complete(&self) -> bool {
-        self.results.len() == self.order.len()
-            && self.order.iter().all(|id| self.results.contains_key(id))
-    }
-
-    fn into_results(mut self) -> VecDeque<(String, ToolExecution)> {
-        let mut results = VecDeque::with_capacity(self.order.len());
-        for id in self.order {
-            if let Some(result) = self.results.remove(&id) {
-                results.push_back(result);
-            }
-        }
-        results
-    }
-}
-
-impl<'a> ToolRuns<'a> {
-    fn new() -> Self {
-        Self {
-            futures: Vec::new(),
-            cursor: 0,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.futures.is_empty()
-    }
-
-    fn push(&mut self, run: impl Future<Output = ToolRunOutput> + 'a) {
-        self.futures.push(Box::pin(run));
-    }
-
-    async fn next(&mut self) -> ToolRunOutput {
-        future::poll_fn(|context| self.poll_next(context)).await
-    }
-
-    fn poll_next(&mut self, context: &mut Context<'_>) -> Poll<ToolRunOutput> {
-        let count = self.futures.len();
-        if count == 0 {
-            return Poll::Ready(Err(IterationLoopError::IncompleteToolBatch));
-        }
-
-        let start = self.cursor % count;
-        for offset in 0..count {
-            let index = (start + offset) % count;
-            if let Poll::Ready(output) = self.futures[index].as_mut().poll(context) {
-                drop(self.futures.swap_remove(index));
-                self.cursor = if self.futures.is_empty() {
-                    0
-                } else {
-                    index % self.futures.len()
-                };
-                return Poll::Ready(output);
-            }
-        }
-
-        self.cursor = (start + 1) % count;
-        Poll::Pending
-    }
-}
-
-async fn execute_scheduled_call(tools: &ToolSetHandle<'_>, call: ScheduledCall) -> ToolRunOutput {
-    let id = call.id;
-    let span = tracing::info_span!("toolcall", tool = %call.call.name);
-    let execution = {
-        let invocation = match ToolInvocation::try_new(
-            Some(&call.call.id),
-            &call.call.name,
-            &call.call.arguments_json,
-        ) {
-            Ok(invocation) => invocation,
-            Err(error) => {
-                return Ok((
-                    id,
-                    call.call.id,
-                    ToolExecution {
-                        content: error.to_string(),
-                        ok: false,
-                    },
-                ));
-            }
+    fn merge_joined(&mut self, joined: Option<ToolJoinHandle>) {
+        let Some(joined) = joined else {
+            return;
         };
-        ToolExecutor::new(tools)
-            .execute(&invocation)
-            .instrument(span.clone())
-            .await
-    };
-    span.in_scope(|| {
-        if execution.ok {
-            tracing::info!(name: "result", ok = true);
-        } else {
-            tracing::warn!(name: "result", ok = false);
+        match self.joined.as_mut() {
+            Some(active) => active.merge(joined),
+            None => self.joined = Some(joined),
         }
-    });
-    Ok((id, call.call.id, execution))
+    }
+}
+
+fn dispatch_scheduled_calls(
+    tools: &ToolSetHandle<'_>,
+    calls: Vec<ScheduledCall>,
+) -> (Option<ToolJoinHandle>, Option<ToolDetachHandle>) {
+    if calls.is_empty() {
+        return (None, None);
+    }
+    let calls = calls
+        .into_iter()
+        .map(|call| call.invocation)
+        .collect::<Vec<_>>();
+    let (joined, detached) = ToolRunner::new(tools).run(calls);
+    (Some(joined), detached)
+}
+
+fn tool_result_parts((invocation, output): (ToolInvocation, ToolOutput)) -> (ToolCall, ToolOutput) {
+    (
+        ToolCall {
+            id: invocation.id().unwrap_or_default().to_owned(),
+            name: invocation.name().to_owned(),
+            arguments_json: invocation.arguments_json().to_owned(),
+        },
+        output,
+    )
 }
 
 #[cfg(test)]
@@ -508,13 +436,12 @@ mod tests {
 
     use claw_permission::{AllowAll, RiskClass};
     use claw_tool::{
-        SyncToolHandler, Tool, ToolGroup, ToolInvocation, ToolOutput, ToolRegistry, ToolResult,
-        ToolSpec,
+        SyncToolHandler, Tool, ToolGroup, ToolInvocation, ToolOutput, ToolResult, ToolSet, ToolSpec,
     };
     use futures_lite::future::block_on;
 
     use super::*;
-    use crate::agent::base_agent::stream::AgentStreamHandle;
+    use crate::agent::base_agent::stream::BaseAgentStream;
 
     struct CountingTool {
         name: &'static str,
@@ -530,16 +457,16 @@ mod tests {
             r#"{"type":"function","function":{"name":"test","parameters":{"type":"object"}}}"#
         }
 
-        fn classify(&self, _call: &ToolInvocation<'_>) -> claw_permission::Action {
+        fn classify(&self, _call: &ToolInvocation) -> claw_permission::Action {
             claw_permission::Action::new(self.name, RiskClass::High)
         }
     }
 
     impl SyncToolHandler for CountingTool {
-        fn invoke(&self, _call: &ToolInvocation<'_>) -> ToolResult<ToolOutput> {
+        fn invoke(&self, _call: &ToolInvocation) -> ToolResult<ToolOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(ToolOutput {
-                output: self.name.to_owned(),
+                content: self.name.to_owned(),
                 ok: true,
             })
         }
@@ -574,9 +501,8 @@ mod tests {
         }
     }
 
-    fn test_tools(executions: &Arc<AtomicUsize>) -> (Arc<ToolRegistry>, claw_tool::ToolSet) {
-        let registry = Arc::new(ToolRegistry::new());
-        let mut tool_set = registry.tool_set();
+    fn test_tools(executions: &Arc<AtomicUsize>) -> ToolSet {
+        let mut tool_set = ToolSet::empty();
         tool_set
             .add_group(ToolGroup::new(
                 "test",
@@ -593,13 +519,13 @@ mod tests {
                 ],
             ))
             .expect("test tools are valid");
-        (registry, tool_set)
+        tool_set
     }
 
     #[test]
-    fn allowed_tools_run_while_permission_is_pending_and_results_keep_call_order() {
+    fn allowed_tools_run_while_permission_is_pending_and_results_use_completion_order() {
         let executions = Arc::new(AtomicUsize::new(0));
-        let (_registry, mut tool_set) = test_tools(&executions);
+        let mut tool_set = test_tools(&executions);
         let tools = tool_set.begin().expect("test tool set starts");
         let tool_calls = vec![
             ToolCall {
@@ -613,7 +539,7 @@ mod tests {
                 arguments_json: "{}".to_owned(),
             },
         ];
-        let control = AgentStreamHandle::control();
+        let control = BaseAgentStream::control();
         let permission = SelectivePermission {
             executions: Arc::clone(&executions),
             checks: Cell::new(0),
@@ -640,13 +566,19 @@ mod tests {
             [ToolCallId::new(0), ToolCallId::new(1)]
         );
         assert_eq!(executions.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            events.last(),
+            Some(IterationLoopEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::End
+            )))
+        ));
         let results = events
             .into_iter()
             .filter_map(|event| match event {
-                IterationLoopEvent::ToolResult {
-                    tool_call_id,
-                    execution,
-                } => Some((tool_call_id, execution)),
+                IterationLoopEvent::Iteration(IterationEvent::ToolResult(StreamPart::Delta((
+                    call,
+                    output,
+                )))) => Some((call.id, output)),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -654,17 +586,17 @@ mod tests {
             results,
             vec![
                 (
-                    "call-deny".to_owned(),
-                    ToolExecution {
-                        content: "policy denied".to_owned(),
-                        ok: false,
+                    "call-allow".to_owned(),
+                    ToolOutput {
+                        content: "allowed".to_owned(),
+                        ok: true,
                     },
                 ),
                 (
-                    "call-allow".to_owned(),
-                    ToolExecution {
-                        content: "allowed".to_owned(),
-                        ok: true,
+                    "call-deny".to_owned(),
+                    ToolOutput {
+                        content: "policy denied".to_owned(),
+                        ok: false,
                     },
                 ),
             ]
@@ -674,7 +606,7 @@ mod tests {
     #[test]
     fn yolo_policy_rejects_duplicate_provider_ids_before_execution() {
         let executions = Arc::new(AtomicUsize::new(0));
-        let (_registry, mut tool_set) = test_tools(&executions);
+        let mut tool_set = test_tools(&executions);
         let tools = tool_set.begin().expect("test tool set starts");
         let tool_calls = vec![
             ToolCall {

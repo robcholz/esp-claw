@@ -1,35 +1,10 @@
-use core::pin::Pin;
-use core::task::{Context, Poll};
-
-use async_channel::{Receiver, Sender};
+use async_channel::Sender;
 use claw_permission::PermissionLevel;
-use claw_persistence::PersistenceError;
-use futures_core::Stream;
+use strum::IntoStaticStr;
 
 use crate::agent::ReasoningEffort;
 
-use super::command::{ControlOp, SessionCommand, SessionEndpoint};
-use super::{InputRequestId, Message, SessionEvent, SessionId};
-
-/// Failure opening a session event stream.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum OpenSessionError {
-    #[error("session not found: {0}")]
-    SessionNotFound(SessionId),
-    #[error("session is already open: {0}")]
-    AlreadyOpen(SessionId),
-    #[error("agent runtime is not running")]
-    WorkerStopped,
-}
-
-/// Failure creating a session through the session manager.
-#[derive(Debug, thiserror::Error)]
-pub enum SessionCreateError {
-    #[error("agent runtime is not running")]
-    WorkerStopped,
-    #[error(transparent)]
-    Persistence(#[from] PersistenceError),
-}
+use super::{InputRequestId, Message, SessionId};
 
 /// Failure sending a command through a session control handle.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -50,6 +25,47 @@ pub enum SessionControlError {
     Persistence,
 }
 
+#[derive(Clone, Copy, Debug, IntoStaticStr, PartialEq, Eq)]
+pub(super) enum ControlOp {
+    #[strum(serialize = "interrupt")]
+    Interrupt,
+    #[strum(serialize = "cancel")]
+    Cancel,
+}
+
+pub(super) enum SessionCommand {
+    Append {
+        lease: u64,
+        message: Message,
+        ack: Sender<Result<(), SessionControlError>>,
+    },
+    Respond {
+        lease: u64,
+        request: InputRequestId,
+        message: Message,
+        ack: Sender<Result<(), SessionControlError>>,
+    },
+    Control {
+        lease: u64,
+        op: ControlOp,
+        ack: Sender<Result<(), SessionControlError>>,
+    },
+    SetReasoningEffort {
+        lease: u64,
+        effort: ReasoningEffort,
+        ack: Sender<Result<(), SessionControlError>>,
+    },
+    SetPermissionLevel {
+        lease: u64,
+        level: PermissionLevel,
+        ack: Sender<Result<(), SessionControlError>>,
+    },
+    Close {
+        lease: u64,
+        ack: Sender<Result<(), SessionControlError>>,
+    },
+}
+
 /// Cloneable write/control half of an open session.
 #[derive(Clone)]
 pub struct SessionControl {
@@ -58,8 +74,7 @@ pub struct SessionControl {
 }
 
 impl SessionControl {
-    pub(crate) fn new(endpoint: SessionEndpoint) -> Self {
-        let (lease, commands) = endpoint.into_parts();
+    pub(super) fn new(lease: u64, commands: Sender<SessionCommand>) -> Self {
         Self { lease, commands }
     }
 
@@ -148,19 +163,19 @@ impl SessionControl {
             .unwrap_or(Err(SessionControlError::WorkerStopped))
     }
 
-    /// Request a stop at the current BaseAgent iteration boundary.
+    /// Request a stop at the current Agent turn's iteration boundary.
     pub async fn interrupt(&self) -> Result<(), SessionControlError> {
         self.send_control(ControlOp::Interrupt).await
     }
 
-    /// Cooperatively abort the current BaseAgent task immediately.
+    /// Cooperatively abort the current Agent turn immediately.
     pub async fn cancel(&self) -> Result<(), SessionControlError> {
         self.send_control(ControlOp::Cancel).await
     }
 
     /// Close this event stream. The session id stays live; dirty state is
     /// persisted by the runtime's global persistence boundary.
-    pub async fn close_session(&self) -> Result<(), SessionControlError> {
+    pub async fn close(&self) -> Result<(), SessionControlError> {
         let (ack, result) = async_channel::bounded(1);
         self.commands
             .send(SessionCommand::Close {
@@ -189,84 +204,5 @@ impl SessionControl {
             .recv()
             .await
             .unwrap_or(Err(SessionControlError::WorkerStopped))
-    }
-}
-
-/// One long-lived Session event stream with its control surface.
-///
-/// Dropping the stream asynchronously closes its lease; use [`close`](Self::close)
-/// when the caller must wait until the active Agent has returned.
-pub struct SessionStream {
-    control: SessionControl,
-    events: Pin<Box<Receiver<SessionEvent>>>,
-}
-
-impl SessionStream {
-    pub(crate) fn new(endpoint: SessionEndpoint, events: Receiver<SessionEvent>) -> Self {
-        Self {
-            control: SessionControl::new(endpoint),
-            events: Box::pin(events),
-        }
-    }
-
-    /// Clone the write/control capability without cloning this stream receiver.
-    pub fn control(&self) -> SessionControl {
-        self.control.clone()
-    }
-
-    pub async fn append(&self, message: Message) -> Result<(), SessionControlError> {
-        self.control.append(message).await
-    }
-
-    pub async fn respond(
-        &self,
-        request: InputRequestId,
-        message: Message,
-    ) -> Result<(), SessionControlError> {
-        self.control.respond(request, message).await
-    }
-
-    pub async fn set_reasoning_effort(
-        &self,
-        effort: ReasoningEffort,
-    ) -> Result<(), SessionControlError> {
-        self.control.set_reasoning_effort(effort).await
-    }
-
-    pub async fn set_permission_level(
-        &self,
-        level: PermissionLevel,
-    ) -> Result<(), SessionControlError> {
-        self.control.set_permission_level(level).await
-    }
-
-    pub async fn interrupt(&self) -> Result<(), SessionControlError> {
-        self.control.interrupt().await
-    }
-
-    pub async fn cancel(&self) -> Result<(), SessionControlError> {
-        self.control.cancel().await
-    }
-
-    pub async fn close(&self) -> Result<(), SessionControlError> {
-        self.control.close_session().await
-    }
-}
-
-impl Stream for SessionStream {
-    type Item = SessionEvent;
-
-    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().events.as_mut().poll_next(context)
-    }
-}
-
-impl Drop for SessionStream {
-    fn drop(&mut self) {
-        let (ack, _result) = async_channel::bounded(1);
-        let _ = self.control.commands.try_send(SessionCommand::Close {
-            lease: self.control.lease,
-            ack,
-        });
     }
 }

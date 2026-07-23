@@ -6,7 +6,9 @@ use support::Sse;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
-use claw_agent::{stream::StreamPart, AgentSystem, Message, SessionEvent};
+use claw_agent::{
+    stream::StreamPart, AgentSystem, IterationEvent, Message, SessionEvent, TurnEvent,
+};
 use claw_interface::{
     Cancel, ClawFs, ClawHttp, DiskFs, HttpJsonRequest, HttpResponse, HttpResponseFuture,
     HttpStatusCode, ImmediateTimer, StdThread, TokioExecutor,
@@ -127,8 +129,7 @@ fn assert_submit_error(root: &str, fixture: &Fixture) {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.append(Message::text(format!("trigger {}", fixture.case)))).unwrap();
     let events = drain_until_turn_ended(&mut events);
     let errors = error_messages(&events).join("\n");
@@ -152,15 +153,18 @@ fn assert_tool_error(root: &str, fixture: &Fixture) {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
     block_on(control.append(Message::text(format!("trigger {}", fixture.case)))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
     assert!(
-        events.iter().any(
-            |event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == &fixture.final_output)
-        ),
+        events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Turn(
+                TurnEvent::Output(StreamPart::Delta(text))
+                    | TurnEvent::Iteration(IterationEvent::Output(StreamPart::Delta(text)))
+            ) if text == &fixture.final_output
+        )),
         "case {}: {events:?}",
         fixture.case
     );
@@ -231,7 +235,8 @@ fn error_messages(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Error { message } => Some(message.clone()),
+            SessionEvent::Error(error) => Some(error.to_string()),
+            SessionEvent::Turn(TurnEvent::Error(error)) => Some(error.to_string()),
             _ => None,
         })
         .collect()

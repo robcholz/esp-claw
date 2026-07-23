@@ -1,34 +1,36 @@
-//! Complete typed DTO used to persist and restore one Agent.
+//! Durable state owned by one BaseAgent and its stateful components.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
+use claw_api::ToolCall;
 use claw_persistence::{DurablePartError, DurableStateCodec, SchemaVersion, StateBlob, StateSlice};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::context_adapters::{AgentModeState, ResumedState};
+use crate::agent::context_adapters::AgentMode;
 use crate::agent::AgentKind;
 
-/// Complete currently implemented Agent recovery DTO.
+/// Complete currently implemented BaseAgent recovery DTO.
 ///
 /// Conversation history is not included: it is a projection of the canonical
-/// transcript store. Iteration-local tool-call IDs are never persisted here.
+/// transcript store. Runtime-only stream and poll state is not durable.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub(crate) struct AgentState {
+pub(in crate::agent) struct BaseAgentState {
     kind: String,
-    agent_mode: AgentModeState,
-    resumed: ResumedState,
+    mode: AgentMode,
+    loaded_tool_groups: BTreeSet<String>,
+    /// Calls checkpointed before execution and retained until their results
+    /// have been recorded in the transcript.
+    inflight_toolcalls: Vec<ToolCall>,
 }
 
-impl AgentState {
-    pub(in crate::agent) fn new(
-        kind: &AgentKind,
-        agent_mode: AgentModeState,
-        resumed: ResumedState,
-    ) -> Self {
+impl BaseAgentState {
+    pub(in crate::agent) fn new(kind: &AgentKind) -> Self {
         Self {
             kind: kind.as_str().to_owned(),
-            agent_mode,
-            resumed,
+            mode: AgentMode::Normal,
+            loaded_tool_groups: BTreeSet::new(),
+            inflight_toolcalls: Vec::new(),
         }
     }
 
@@ -36,60 +38,41 @@ impl AgentState {
         AgentKind::new(self.kind.clone())
     }
 
-    pub(in crate::agent) fn into_parts(self) -> (AgentModeState, ResumedState) {
-        (self.agent_mode, self.resumed)
+    pub(in crate::agent) fn mode(&self) -> AgentMode {
+        self.mode
     }
-}
 
-/// Assembly sink used by authoritative Agent components.
-pub(in crate::agent) struct AgentStateBuilder {
-    kind: AgentKind,
-    agent_mode: Option<AgentModeState>,
-    resumed: Option<ResumedState>,
-}
+    pub(in crate::agent) fn set_mode(&mut self, mode: AgentMode) {
+        self.mode = mode;
+    }
 
-impl AgentStateBuilder {
-    pub(super) fn new(kind: AgentKind) -> Self {
-        Self {
-            kind,
-            agent_mode: None,
-            resumed: None,
+    pub(in crate::agent) fn loaded_tool_groups(&self) -> &BTreeSet<String> {
+        &self.loaded_tool_groups
+    }
+
+    pub(in crate::agent) fn record_loaded_tool_group(&mut self, group_id: String) {
+        self.loaded_tool_groups.insert(group_id);
+    }
+
+    pub(in crate::agent) fn inflight_toolcalls(&self) -> &[ToolCall] {
+        &self.inflight_toolcalls
+    }
+
+    pub(in crate::agent) fn record_inflight_toolcalls(&mut self, calls: Vec<ToolCall>) {
+        for call in calls {
+            if !self.inflight_toolcalls.contains(&call) {
+                self.inflight_toolcalls.push(call);
+            }
         }
     }
 
-    pub(in crate::agent) fn set_resumed(&mut self, state: ResumedState) {
-        debug_assert!(
-            self.resumed.is_none(),
-            "multiple adapters contributed ResumedState"
-        );
-        if self.resumed.is_none() {
-            self.resumed = Some(state);
-        }
-    }
-
-    pub(in crate::agent) fn set_agent_mode(&mut self, state: AgentModeState) {
-        debug_assert!(
-            self.agent_mode.is_none(),
-            "multiple adapters contributed AgentModeState"
-        );
-        if self.agent_mode.is_none() {
-            self.agent_mode = Some(state);
-        }
-    }
-
-    pub(super) fn finish(self) -> AgentState {
-        AgentState::new(
-            &self.kind,
-            self.agent_mode
-                .expect("configured AgentModeContextAdapter must contribute AgentModeState"),
-            self.resumed
-                .expect("configured ResumedContextAdapter must contribute ResumedState"),
-        )
+    pub(in crate::agent) fn remove_inflight_toolcall(&mut self, id: &str) {
+        self.inflight_toolcalls.retain(|call| call.id != id);
     }
 }
 
-impl DurableStateCodec for AgentState {
-    const SCHEMA_VERSION: SchemaVersion = 1;
+impl DurableStateCodec for BaseAgentState {
+    const SCHEMA_VERSION: SchemaVersion = 2;
 
     fn encode_state(&self) -> Result<StateBlob<'_>, DurablePartError> {
         Ok(StateBlob {
@@ -112,22 +95,29 @@ impl DurableStateCodec for AgentState {
 
 #[cfg(test)]
 mod tests {
-    use super::AgentState;
-    use crate::agent::context_adapters::{AgentModeState, ResumedState};
+    use super::BaseAgentState;
+    use crate::agent::context_adapters::AgentMode;
     use crate::agent::AgentKind;
+    use claw_api::ToolCall;
     use claw_persistence::{DurableStateCodec, StateSlice};
 
     #[test]
-    fn state_codec_round_trip_preserves_typed_component_dtos() {
-        let state = AgentState::new(
-            &AgentKind::from_static("worker"),
-            AgentModeState::Plan,
-            ResumedState::new(vec!["memory".to_owned()]),
-        );
+    fn state_codec_round_trip_preserves_agent_state() {
+        let mut state = BaseAgentState::new(&AgentKind::from_static("worker"));
+        state.set_mode(AgentMode::Plan);
+        state.record_loaded_tool_group("memory".to_owned());
+        state.record_inflight_toolcalls(vec![ToolCall {
+            id: "call-1".to_owned(),
+            name: "profile_read".to_owned(),
+            arguments_json: r#"{"document":"user"}"#.to_owned(),
+        }]);
 
         let encoded = state.encode_state().expect("state encodes").into_owned();
-        let decoded = AgentState::decode_state(
-            AgentState::SCHEMA_VERSION,
+        let json: serde_json::Value =
+            serde_json::from_slice(&encoded.bytes).expect("state is JSON");
+        assert_eq!(json["inflight_toolcalls"][0]["id"], "call-1");
+        let decoded = BaseAgentState::decode_state(
+            BaseAgentState::SCHEMA_VERSION,
             StateSlice {
                 bytes: &encoded.bytes,
             },

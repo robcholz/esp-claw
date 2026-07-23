@@ -5,7 +5,10 @@ use support::Sse;
 
 use std::collections::BTreeMap;
 
-use claw_agent::{stream::StreamPart, AgentPersistenceConfig, AgentSystem, Message, SessionEvent};
+use claw_agent::{
+    stream::StreamPart, AgentPersistenceConfig, AgentSystem, IterationEvent, Message, SessionEvent,
+    TurnEvent,
+};
 use claw_api::{BackendKind, ClawApiConfig};
 use claw_interface::{
     Cancel, ClawHttp, DiskFs, HttpJsonRequest, HttpResponse, HttpResponseFuture, HttpStatusCode,
@@ -29,18 +32,20 @@ fn turn_without_linked_api_reports_not_configured() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("run without api"))).unwrap();
     let events = drain_until_turn_ended(&mut events);
 
     assert!(
         events.iter().any(|event| {
-            matches!(
-                event,
-                SessionEvent::Error { message } if message.contains("not configured")
-            )
+            match event {
+                SessionEvent::Error(error) => error.to_string().contains("not configured"),
+                SessionEvent::Turn(TurnEvent::Error(error)) => {
+                    error.to_string().contains("not configured")
+                }
+                _ => false,
+            }
         }),
         "{events:?}"
     );
@@ -120,7 +125,7 @@ trait ConstructionSystem: Sized {
     fn open_session(
         &self,
         session: claw_agent::SessionId,
-    ) -> claw_agent::AgentResult<claw_agent::SessionStream>;
+    ) -> claw_agent::AgentResult<(claw_agent::SessionControl, claw_agent::SessionStream)>;
 }
 
 impl ConstructionSystem for MemConstructionSystem {
@@ -141,7 +146,7 @@ impl ConstructionSystem for MemConstructionSystem {
     fn open_session(
         &self,
         session: claw_agent::SessionId,
-    ) -> claw_agent::AgentResult<claw_agent::SessionStream> {
+    ) -> claw_agent::AgentResult<(claw_agent::SessionControl, claw_agent::SessionStream)> {
         self.open_session(session)
     }
 }
@@ -164,7 +169,7 @@ impl ConstructionSystem for DiskConstructionSystem {
     fn open_session(
         &self,
         session: claw_agent::SessionId,
-    ) -> claw_agent::AgentResult<claw_agent::SessionStream> {
+    ) -> claw_agent::AgentResult<(claw_agent::SessionControl, claw_agent::SessionStream)> {
         self.open_session(session)
     }
 }
@@ -179,14 +184,19 @@ fn assert_construction_case<System: ConstructionSystem>(
     match System::build(config, persistence) {
         Ok(system) if expect_ok => {
             let session = system.new_session();
-            let mut events = system.open_session(session).unwrap();
-            let control = events.control();
+            let (control, mut events) = system.open_session(session).unwrap();
             block_on(control.append(Message::text(format!("construction config {case}")))).unwrap();
             let events = drain_until_turn_ended(&mut events);
             assert!(
-                events.iter().any(
-                    |event| matches!(event, SessionEvent::Output(StreamPart::Delta(text)) if text == "construction-ok")
-                ),
+                events.iter().any(|event| matches!(
+                    event,
+                    SessionEvent::Turn(
+                        TurnEvent::Output(StreamPart::Delta(text))
+                            | TurnEvent::Iteration(IterationEvent::Output(
+                                StreamPart::Delta(text)
+                            ))
+                    ) if text == "construction-ok"
+                )),
                 "case {case}: {events:?}"
             );
         }

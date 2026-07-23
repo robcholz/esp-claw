@@ -16,7 +16,10 @@
 //!   --target x86_64-unknown-linux-gnu
 //! ```
 
-use claw_agent::{stream::StreamPart, AgentSystem, Message, SessionEvent, SessionPersistence};
+use claw_agent::{
+    stream::StreamPart, AgentSystem, IterationEvent, Message, SessionEvent, SessionPersistence,
+    TurnEvent,
+};
 use claw_api::{BackendKind, ClawApiConfig};
 use claw_interface::http::SliceChunks;
 use claw_interface::{
@@ -86,9 +89,9 @@ impl ToolSpec for TimeNowTool {
 }
 
 impl SyncToolHandler for TimeNowTool {
-    fn invoke(&self, _call: &ToolInvocation<'_>) -> ToolResult<ToolOutput> {
+    fn invoke(&self, _call: &ToolInvocation) -> ToolResult<ToolOutput> {
         Ok(ToolOutput {
-            output: "2026-06-29T17:00:00Z".into(),
+            content: "2026-06-29T17:00:00Z".into(),
             ok: true,
         })
     }
@@ -126,45 +129,65 @@ async fn main() -> anyhow::Result<()> {
         "Hello from the agent — the local time is 2026-06-29T17:00:00Z.",
     )]);
 
-    let system =
-        AgentSystem::<MemFs, Sse<BlockingHttpAdapter<SharedScriptHttp>>, ImmediateTimer>::new::<
-            StdThread,
-            TokioExecutor,
-        >(claw_agent::AgentPersistenceConfig {
+    let system = AgentSystem::<
+        MemFs,
+        Sse<BlockingHttpAdapter<SharedScriptHttp>>,
+        ImmediateTimer,
+    >::with_tool_groups::<StdThread, TokioExecutor>(
+        claw_agent::AgentPersistenceConfig {
             persistence_root: "/mem".to_string(),
             skill_roots: Vec::new(),
-        })?;
+        },
+        [ToolGroup::new(
+            "example",
+            true,
+            [Tool::from_sync(TimeNowTool)],
+        )],
+    )?;
     system.link_api(scripted_llm(), claw_agent::ApiUsage::RootAgent, true)?;
-    system.tool_registry().register_group(ToolGroup::new(
-        "example",
-        true,
-        [Tool::from_sync(TimeNowTool)],
-    ))?;
     println!("registered tool `time_now`");
     system.start_all()?;
     let session = system.new_session(SessionPersistence::Persistent)?;
 
     // 2. Drive the loop: explicit session id selects the agent session.
-    let mut events = system.open_session(session)?;
-    events.append(Message::text("Hi, what time is it?")).await?;
+    let (control, mut events) = system.open_session(session)?;
+    control
+        .append(Message::text("Hi, what time is it?"))
+        .await?;
 
     println!("\nsession `{session}` events:");
     let mut outputs = Vec::new();
     while let Some(event) = events.next().await {
+        let event = event?;
         match event {
-            SessionEvent::Output(StreamPart::Delta(text)) => {
+            SessionEvent::Turn(TurnEvent::Output(StreamPart::Delta(text)))
+            | SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Output(
+                StreamPart::Delta(text),
+            ))) => {
                 println!("  > {text}");
                 outputs.push(text);
             }
-            SessionEvent::Reasoning(StreamPart::Delta(text)) => println!("  [thinking] {text}"),
-            SessionEvent::ToolCalls(StreamPart::Delta(call)) => {
-                println!("  [tools] {}", call.name)
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Reasoning(
+                StreamPart::Delta(text),
+            ))) => println!("  [thinking] {text}"),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::Delta((call, output)),
+            ))) => {
+                println!(
+                    "  [tool] {}: {}",
+                    call.name,
+                    if output.ok { "ok" } else { "failed" }
+                )
             }
-            SessionEvent::Reasoning(StreamPart::End)
-            | SessionEvent::Output(StreamPart::End)
-            | SessionEvent::ToolCalls(StreamPart::End) => {}
-            SessionEvent::Error { message } => println!("  [error] {message}"),
-            SessionEvent::TurnEnded { .. } => break,
+            SessionEvent::Turn(TurnEvent::Iteration(
+                IterationEvent::Reasoning(StreamPart::End)
+                | IterationEvent::Output(StreamPart::End)
+                | IterationEvent::ToolResult(StreamPart::End),
+            ))
+            | SessionEvent::Turn(TurnEvent::Output(StreamPart::End)) => {}
+            SessionEvent::Error(error) => println!("  [error] {error}"),
+            SessionEvent::Turn(TurnEvent::Error(error)) => println!("  [error] {error}"),
+            SessionEvent::Turn(TurnEvent::Ended { .. }) => break,
             other => println!("  [{other:?}]"),
         }
     }

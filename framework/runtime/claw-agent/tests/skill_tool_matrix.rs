@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use claw_agent::{
-    stream::StreamPart, AgentPersistenceConfig, AgentSystem, IterationId, Message, SessionEvent,
-    TurnId, TurnOrigin,
+    stream::StreamPart, AgentPersistenceConfig, AgentSystem, IterationEvent, IterationId, Message,
+    SessionEvent, TurnEvent, TurnId, TurnOrigin,
 };
 use claw_interface::{
     Cancel, ClawFs, ClawHttp, DiskFs, HttpJsonRequest, HttpResponse, HttpResponseFuture,
@@ -55,8 +55,7 @@ fn skill_tools_csv_matrix_scans_roots_reloads_and_activates_documents() {
         let session = system
             .new_session(claw_agent::SessionPersistence::Persistent)
             .unwrap();
-        let mut events = system.open_session(session).unwrap();
-        let control = events.control();
+        let (control, mut events) = system.open_session(session).unwrap();
         block_on(control.append(Message::text(format!("run skill matrix {}", fixture.case))))
             .unwrap();
         let events = drain_until_turn_ended(&mut events);
@@ -363,17 +362,21 @@ fn assert_absent_fragments(text: &str, fragments: &str, case: &str) {
 }
 
 fn assert_turn_bracket(events: &[SessionEvent], case: &str) {
-    assert_eq!(
-        events.first(),
-        Some(&SessionEvent::TurnStarted {
-            turn: TurnId(1),
-            origin: TurnOrigin::User,
-        }),
+    assert!(
+        matches!(
+            events.first(),
+            Some(SessionEvent::Turn(TurnEvent::Started {
+                turn: TurnId(1),
+                origin: TurnOrigin::User,
+            }))
+        ),
         "case {case}"
     );
-    assert_eq!(
-        events.last(),
-        Some(&SessionEvent::TurnEnded { turn: TurnId(1) }),
+    assert!(
+        matches!(
+            events.last(),
+            Some(SessionEvent::Turn(TurnEvent::Ended { turn: TurnId(1) }))
+        ),
         "case {case}"
     );
 }
@@ -382,7 +385,9 @@ fn iteration_ids(events: &[SessionEvent]) -> Vec<IterationId> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::IterationStarted { iteration } => Some(*iteration),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Started { iteration })) => {
+                Some(*iteration)
+            }
             _ => None,
         })
         .collect()
@@ -392,7 +397,9 @@ fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::ToolCalls(StreamPart::Delta(call)) => Some(call.name.clone()),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::Delta((call, _)),
+            ))) => Some(call.name.clone()),
             _ => None,
         })
         .collect()
@@ -402,7 +409,10 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
+            SessionEvent::Turn(
+                TurnEvent::Output(StreamPart::Delta(text))
+                | TurnEvent::Iteration(IterationEvent::Output(StreamPart::Delta(text))),
+            ) => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -412,7 +422,8 @@ fn error_messages(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Error { message } => Some(message.clone()),
+            SessionEvent::Error(error) => Some(error.to_string()),
+            SessionEvent::Turn(TurnEvent::Error(error)) => Some(error.to_string()),
             _ => None,
         })
         .collect()

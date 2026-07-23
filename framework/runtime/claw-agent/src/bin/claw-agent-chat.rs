@@ -22,12 +22,12 @@ use std::path::Path;
 use anstyle::{AnsiColor, Style};
 use anyhow::{bail, Result};
 use claw_agent::{
-    stream::StreamPart, AgentPersistenceConfig, HostAgentSystem, InputRequestId, InputRequestKind,
-    Message, PermissionLevel, SessionControl, SessionEvent, SessionPersistence, SessionStream,
-    ToolCall, TurnOrigin,
+    stream::StreamPart, AgentPersistenceConfig, AgentSystem, InputRequestId, InputRequestKind,
+    IterationEvent, Message, PermissionLevel, SessionControl, SessionError, SessionEvent,
+    SessionPersistence, SessionStream, ToolCall, ToolOutput, TurnEvent, TurnOrigin,
 };
 use claw_api::{ApiUsage, BackendKind, ClawApiConfig};
-use claw_interface::{StdThread, TokioExecutor};
+use claw_interface::{DiskFs, RealHttp, StdThread, TokioExecutor, TokioTimer};
 use claw_log::{LevelFilter, LogOutput, TracingConfig};
 use futures_lite::StreamExt;
 
@@ -101,57 +101,64 @@ impl ChatDriver {
         above_prompt: bool,
     ) -> Result<RenderOutcome> {
         let outcome = match event {
-            SessionEvent::TurnStarted { origin, .. } => {
+            SessionEvent::Turn(TurnEvent::Started { origin, .. }) => {
                 self.content.start_turn(above_prompt, editor)?;
                 self.active_origin = Some(origin);
                 self.saw_output = false;
                 RenderOutcome::TurnStarted
             }
-            SessionEvent::InputRequested { request, kind } => {
+            SessionEvent::Turn(TurnEvent::InputRequested { request, kind }) => {
                 self.content
                     .output(StreamPart::Delta(format_input_request(&kind)))?;
                 self.content.output(StreamPart::End)?;
                 self.content.finish(editor)?;
                 RenderOutcome::InputRequested(request)
             }
-            SessionEvent::Reasoning(part) => {
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Reasoning(part))) => {
                 self.content.reasoning(part)?;
                 RenderOutcome::Continue
             }
-            SessionEvent::Output(part) => {
+            SessionEvent::Turn(TurnEvent::Output(part))
+            | SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Output(part))) => {
                 self.saw_output |= self.content.output(part)?;
                 RenderOutcome::Continue
             }
-            SessionEvent::ToolCalls(part) => {
-                self.content.tool_calls(part, editor)?;
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(part))) => {
+                self.content.tool_result(part, editor)?;
                 RenderOutcome::Continue
             }
-            SessionEvent::Usage { usage } => {
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Usage { usage })) => {
                 accumulate_usage(&mut self.total_usage, usage);
                 self.content.finish(editor)?;
                 self.content
                     .event(editor, "usage", &format_usage(usage), EventStyle::Usage)?;
                 RenderOutcome::Continue
             }
-            SessionEvent::Error { message } => {
+            SessionEvent::Error(error) => {
                 self.content.finish(editor)?;
                 self.content
-                    .event(editor, "error", &message, EventStyle::Error)?;
+                    .event(editor, "error", &error.to_string(), EventStyle::Error)?;
                 RenderOutcome::Continue
             }
-            SessionEvent::TurnEnded { .. } => {
+            SessionEvent::Turn(TurnEvent::Error(error)) => {
+                self.content.finish(editor)?;
+                self.content
+                    .event(editor, "error", &error.to_string(), EventStyle::Error)?;
+                RenderOutcome::Continue
+            }
+            SessionEvent::Turn(TurnEvent::Ended { .. }) => {
                 self.content.finish(editor)?;
                 let user = matches!(self.active_origin.take(), Some(TurnOrigin::User));
                 let saw_output = std::mem::take(&mut self.saw_output);
                 RenderOutcome::TurnEnded { user, saw_output }
             }
-            SessionEvent::Closed => {
+            SessionEvent::Closed(_) => {
                 self.content.finish(editor)?;
                 RenderOutcome::Closed
             }
-            SessionEvent::IterationStarted { .. } | SessionEvent::IterationEnded => {
-                RenderOutcome::Continue
-            }
+            SessionEvent::Turn(TurnEvent::Iteration(
+                IterationEvent::Started { .. } | IterationEvent::Ended,
+            )) => RenderOutcome::Continue,
         };
         Ok(outcome)
     }
@@ -175,12 +182,12 @@ enum ReplState {
 
 enum IdleActivity {
     Input(Option<LineInput>),
-    Session(Option<SessionEvent>),
+    Session(Option<Result<SessionEvent, SessionError>>),
 }
 
 async fn next_idle_activity(
     input: impl Future<Output = Option<LineInput>>,
-    event: impl Future<Output = Option<SessionEvent>>,
+    event: impl Future<Output = Option<Result<SessionEvent, SessionError>>>,
 ) -> IdleActivity {
     futures_lite::future::race(
         async move { IdleActivity::Input(input.await) },
@@ -192,7 +199,7 @@ async fn next_idle_activity(
 async fn next_activity(
     state: ReplState,
     input: impl Future<Output = Option<LineInput>>,
-    event: impl Future<Output = Option<SessionEvent>>,
+    event: impl Future<Output = Option<Result<SessionEvent, SessionError>>>,
 ) -> IdleActivity {
     match state {
         ReplState::Running => IdleActivity::Session(event.await),
@@ -243,14 +250,20 @@ impl ContentRenderer {
         }
     }
 
-    fn tool_calls(
+    fn tool_result(
         &mut self,
-        part: StreamPart<ToolCall>,
+        part: StreamPart<(ToolCall, ToolOutput)>,
         editor: &mut ChatLineEditor,
     ) -> Result<()> {
         self.finish(editor)?;
-        if let StreamPart::Delta(call) = part {
-            self.event(editor, "tools", &call.name, EventStyle::Tools)?;
+        if let StreamPart::Delta((call, output)) = part {
+            let status = if output.ok { "ok" } else { "failed" };
+            self.event(
+                editor,
+                "tool",
+                &format!("{}: {status}", call.name),
+                EventStyle::Tools,
+            )?;
         }
         Ok(())
     }
@@ -518,12 +531,12 @@ async fn run() -> Result<()> {
         required("CLAW_LLM_BASE_URL")?,
     );
     llm_config.timeout_ms = 60_000;
-    let system = HostAgentSystem::new::<StdThread, TokioExecutor>(persistence)?;
+    let system =
+        AgentSystem::<DiskFs, RealHttp, TokioTimer>::new::<StdThread, TokioExecutor>(persistence)?;
     system.link_api(llm_config, claw_agent::ApiUsage::RootAgent, true)?;
     system.start_all()?;
     let session = system.new_session(SessionPersistence::Persistent)?;
-    let events = system.open_session(session)?;
-    let control = events.control();
+    let (control, events) = system.open_session(session)?;
     let mut chat = ChatDriver::new(control, events);
 
     eprintln!("Memory:  {MEMORY_DIR}");
@@ -575,7 +588,7 @@ async fn run() -> Result<()> {
             }
             IdleActivity::Input(Some(LineInput::Eof) | None) => break,
             IdleActivity::Input(Some(LineInput::Failed(error))) => return Err(error.into()),
-            IdleActivity::Session(Some(event)) => {
+            IdleActivity::Session(Some(Ok(event))) => {
                 match chat.render(event, &mut editor, prompt_active)? {
                     RenderOutcome::Continue => {}
                     RenderOutcome::TurnStarted => state = ReplState::Running,
@@ -593,6 +606,7 @@ async fn run() -> Result<()> {
                     RenderOutcome::Closed => break,
                 }
             }
+            IdleActivity::Session(Some(Err(error))) => return Err(error.into()),
             IdleActivity::Session(None) => break,
         }
     }
@@ -692,21 +706,28 @@ mod tests {
 
     #[test]
     fn idle_repl_receives_session_events_without_waiting_for_stdin() {
-        let event = SessionEvent::TurnStarted {
+        let event = SessionEvent::Turn(TurnEvent::Started {
             turn: claw_agent::TurnId(7),
-            origin: TurnOrigin::Subagent {
-                agent: claw_agent::AgentId(3),
+            origin: TurnOrigin::ToolCall {
+                call: ToolCall {
+                    id: "call-3".to_owned(),
+                    name: "background_work".to_owned(),
+                    arguments_json: "{}".to_owned(),
+                },
             },
-        };
+        });
 
         let activity = futures_lite::future::block_on(next_idle_activity(
             std::future::pending(),
-            std::future::ready(Some(event.clone())),
+            std::future::ready(Some(Ok(event))),
         ));
 
         assert!(matches!(
             activity,
-            IdleActivity::Session(Some(received)) if received == event
+            IdleActivity::Session(Some(Ok(SessionEvent::Turn(TurnEvent::Started {
+                turn: claw_agent::TurnId(7),
+                origin: TurnOrigin::ToolCall { .. },
+            }))))
         ));
     }
 

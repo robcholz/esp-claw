@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use claw_agent::{
-    stream::StreamPart, AgentId, AgentSystem, InputRequestId, InputRequestKind, IterationId,
-    Message, PermissionLevel, SessionEvent, TurnId, TurnOrigin,
+    stream::StreamPart, AgentSystem, InputRequestId, InputRequestKind, IterationEvent, IterationId,
+    Message, PermissionLevel, SessionEvent, TurnEvent, TurnId, TurnOrigin,
 };
 use claw_interface::{
     Cancel, ClawHttp, ClawTimer, HttpJsonRequest, HttpResponse, HttpResponseFuture, HttpStatusCode,
@@ -90,8 +90,7 @@ fn subagent_lifecycle_csv_matrix_drives_background_results_and_graph_updates() {
         let session = system
             .new_session(claw_agent::SessionPersistence::Persistent)
             .unwrap();
-        let mut events = system.open_session(session).unwrap();
-        let control = events.control();
+        let (control, mut events) = system.open_session(session).unwrap();
 
         block_on(control.append(Message::text(format!("delegate {}", fixture.case)))).unwrap();
         let delegated_turn = drain_until_turn_ended(&mut events);
@@ -172,8 +171,7 @@ fn foreground_spawn_returns_the_child_result_to_the_same_tool_call_and_turn() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("delegate in foreground"))).unwrap();
     let turn = drain_until_turn_ended(&mut events);
@@ -224,8 +222,7 @@ fn foreground_child_approval_resumes_the_child_without_entering_either_transcrip
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Ask)).unwrap();
     block_on(control.append(Message::text("delegate with approval"))).unwrap();
@@ -293,8 +290,7 @@ fn foreground_child_timeout_cancels_its_pending_approval_and_resumes_the_root() 
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.set_permission_level(PermissionLevel::Ask)).unwrap();
     block_on(control.append(Message::text("delegate and let approval time out"))).unwrap();
@@ -335,8 +331,7 @@ fn a_user_turn_can_run_while_a_background_subagent_is_still_working() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("start background work"))).unwrap();
     let delegated = drain_until_turn_ended(&mut events);
@@ -352,14 +347,18 @@ fn a_user_turn_can_run_while_a_background_subagent_is_still_working() {
     );
 
     RELEASE_HELD_WORKER.store(true, Ordering::SeqCst);
-    let child = recorded_child_id();
     let delivered = drain_until_turn_ended(&mut events);
-    assert_turn(
-        &delivered,
-        TurnId(3),
-        TurnOrigin::Subagent { agent: child },
-        "background result",
-    );
+    assert!(matches!(
+        delivered.first(),
+        Some(SessionEvent::Turn(TurnEvent::Started {
+            turn: TurnId(3),
+            origin: TurnOrigin::ToolCall { .. },
+        }))
+    ));
+    assert!(matches!(
+        delivered.last(),
+        Some(SessionEvent::Turn(TurnEvent::Ended { turn: TurnId(3) }))
+    ));
     assert_eq!(output_fragments(&delivered), vec!["background delivered"]);
 }
 
@@ -378,8 +377,7 @@ fn completed_background_child_is_inspectable_until_its_result_enters_root_contex
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("inspect completed delivery"))).unwrap();
     let turn = drain_until_turn_ended(&mut events);
@@ -415,8 +413,7 @@ fn cancelled_foreground_spawn_deletes_its_subagent() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text(format!("delegate then {control_name}")))).unwrap();
     wait_until_control_worker_is_pending(control_name);
@@ -455,8 +452,7 @@ fn foreground_timeout_fails_the_tool_call_and_deletes_the_subtree() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("start foreground timeout"))).unwrap();
     wait_until_control_worker_is_pending("foreground timeout");
@@ -486,8 +482,7 @@ fn background_timeout_reports_a_failed_subagent_turn_and_deletes_the_subtree() {
     let session = system
         .new_session(claw_agent::SessionPersistence::Persistent)
         .unwrap();
-    let mut events = system.open_session(session).unwrap();
-    let control = events.control();
+    let (control, mut events) = system.open_session(session).unwrap();
 
     block_on(control.append(Message::text("start background timeout"))).unwrap();
     let delegated = drain_until_turn_ended(&mut events);
@@ -502,10 +497,10 @@ fn background_timeout_reports_a_failed_subagent_turn_and_deletes_the_subtree() {
 
     assert!(matches!(
         timed_out.first(),
-        Some(SessionEvent::TurnStarted {
-            origin: TurnOrigin::Subagent { .. },
+        Some(SessionEvent::Turn(TurnEvent::Started {
+            origin: TurnOrigin::ToolCall { .. },
             ..
-        })
+        }))
     ));
     assert_eq!(
         output_fragments(&timed_out),
@@ -1246,7 +1241,8 @@ async fn wait_for_input_request(
     events: &mut claw_agent::SessionStream,
 ) -> (InputRequestId, InputRequestKind) {
     while let Some(event) = events.next().await {
-        if let SessionEvent::InputRequested { request, kind } = event {
+        let event = event.expect("Session stream failed");
+        if let SessionEvent::Turn(TurnEvent::InputRequested { request, kind }) = event {
             return (request, kind);
         }
     }
@@ -1355,23 +1351,23 @@ fn tool_message_content(body: &str) -> Vec<String> {
         .collect()
 }
 
-fn recorded_child_id() -> AgentId {
-    let child = state()
-        .as_ref()
-        .and_then(|state| state.child_id.clone())
-        .expect("spawn response recorded child id");
-    AgentId::from_wire(&child).expect("valid recorded child id")
-}
-
 fn assert_turn(events: &[SessionEvent], turn: TurnId, origin: TurnOrigin, case: &str) {
-    assert_eq!(
-        events.first(),
-        Some(&SessionEvent::TurnStarted { turn, origin }),
+    assert!(
+        matches!(
+            events.first(),
+            Some(SessionEvent::Turn(TurnEvent::Started {
+                turn: event_turn,
+                origin: event_origin,
+            })) if *event_turn == turn && *event_origin == origin
+        ),
         "case {case}"
     );
-    assert_eq!(
-        events.last(),
-        Some(&SessionEvent::TurnEnded { turn }),
+    assert!(
+        matches!(
+            events.last(),
+            Some(SessionEvent::Turn(TurnEvent::Ended { turn: event_turn }))
+                if *event_turn == turn
+        ),
         "case {case}"
     );
 }
@@ -1380,7 +1376,9 @@ fn iteration_ids(events: &[SessionEvent]) -> Vec<IterationId> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::IterationStarted { iteration } => Some(*iteration),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::Started { iteration })) => {
+                Some(*iteration)
+            }
             _ => None,
         })
         .collect()
@@ -1390,7 +1388,9 @@ fn tools_events(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::ToolCalls(StreamPart::Delta(call)) => Some(call.name.clone()),
+            SessionEvent::Turn(TurnEvent::Iteration(IterationEvent::ToolResult(
+                StreamPart::Delta((call, _)),
+            ))) => Some(call.name.clone()),
             _ => None,
         })
         .collect()
@@ -1400,7 +1400,10 @@ fn output_fragments(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Output(StreamPart::Delta(text)) => Some(text.clone()),
+            SessionEvent::Turn(
+                TurnEvent::Output(StreamPart::Delta(text))
+                | TurnEvent::Iteration(IterationEvent::Output(StreamPart::Delta(text))),
+            ) => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -1410,7 +1413,8 @@ fn error_messages(events: &[SessionEvent]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            SessionEvent::Error { message } => Some(message.clone()),
+            SessionEvent::Error(error) => Some(error.to_string()),
+            SessionEvent::Turn(TurnEvent::Error(error)) => Some(error.to_string()),
             _ => None,
         })
         .collect()
