@@ -17,7 +17,7 @@ use crate::agent::context_adapters::{
 };
 use crate::agent::tools::internal_tools;
 use crate::agent::{Agent, AgentKind, BaseAgentState, ReasoningEffort, ReasoningEffortHandle};
-use crate::config::ApiUsage;
+use crate::config::ApiPurpose;
 
 use super::error::AgentCreateError;
 use super::{AgentId, AgentManager};
@@ -195,12 +195,14 @@ impl<
             AgentCreateError::UnknownKind(kind.as_str().to_owned())
         })?;
         let runtime = manifest.runtime();
-        let skills = self.skills.skill_set();
+        let skill_set = self.skill_registry.skill_set();
         let state = DurableState::new(recovery_state.unwrap_or_else(|| BaseAgentState::new(kind)));
         // The per-kind blacklist stays attached to this ToolSet projection so
         // registry refreshes and later local groups follow the same exact-name
         // policy.
-        let mut tools = self.tools.tool_set_with_blacklist(runtime.tool_blacklist());
+        let mut tools = self
+            .tool_registry
+            .tool_set_with_blacklist(runtime.tool_blacklist());
         let (effect_emitter, effect_inbox) = agent_effect_channel();
         tools.add_group(internal_tools(effect_emitter.clone()))?;
         for extension in extension_tools {
@@ -217,7 +219,7 @@ impl<
                 COMPACTION_KEEP_RECENT_TOKENS,
                 COMPACTION_SEGMENT_TOKEN_BUDGET,
             );
-        let profile_adapter = ProfileContextAdapter::new(self.profile.clone());
+        let profile_adapter = ProfileContextAdapter::new(self.profile_store.clone());
         let adapter = match self.long_term.adapter(kind.as_str()) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -242,20 +244,20 @@ impl<
             Box::new(reasoning_effort_adapter),
             Box::new(resume_adapter),
             Box::new(conversation_history),
-            Box::new(SkillContextAdapter::new(skills)),
+            Box::new(SkillContextAdapter::new(skill_set)),
             Box::new(profile_adapter),
             Box::new(adapter),
         ];
-        let api_usage = if is_root {
-            ApiUsage::RootAgent
+        let api_purpose = if is_root {
+            ApiPurpose::RootAgent
         } else {
-            ApiUsage::SubAgent
+            ApiPurpose::SubAgent
         };
         let base_config = BaseAgentConfig {
             state,
             transcript: transcript,
             api_manager: Arc::clone(&self.api_manager),
-            api_usage,
+            api_purpose,
             tools,
             effect_inbox,
             permission_policy,

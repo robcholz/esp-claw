@@ -13,7 +13,7 @@ use futures_lite::StreamExt as _;
 use getset::Getters;
 use tracing::Instrument as _;
 
-use crate::config::{ApiUsage, SharedApiManager};
+use crate::config::{ApiPurpose, SharedApiManager};
 use crate::session::Message;
 
 use super::context::ContextAdapter;
@@ -36,7 +36,7 @@ pub(in crate::agent) struct BaseAgentConfig {
     pub(in crate::agent) inherited_context: Vec<Block<'static>>,
     pub(in crate::agent) context_adapters: Vec<Box<dyn ContextAdapter>>,
     pub(in crate::agent) api_manager: SharedApiManager,
-    pub(in crate::agent) api_usage: ApiUsage,
+    pub(in crate::agent) api_purpose: ApiPurpose,
     pub(in crate::agent) tools: ToolSet,
     pub(in crate::agent) effect_inbox: AgentEffectInbox,
     pub(in crate::agent) permission_policy: Arc<dyn PermissionPolicy>,
@@ -70,7 +70,7 @@ pub(crate) struct BaseAgent<H: ClawHttp, Timer: ClawTimer> {
     state: DurableState<BaseAgentState>,
     llm: ClawApiAsync<H, Timer>,
     api_manager: SharedApiManager,
-    api_usage: ApiUsage,
+    api_purpose: ApiPurpose,
     retry_policy: RetryPolicy,
     transcript: Box<dyn Transcript>,
     active_turn: Option<TurnHandle>,
@@ -80,7 +80,7 @@ pub(crate) struct BaseAgent<H: ClawHttp, Timer: ClawTimer> {
     #[getset(get = "pub(crate)")]
     context: Context,
     run_state: RunState,
-    iteration_ids: IterationIdAllocator,
+    iteration_id_allocator: IterationIdAllocator,
     context_adapters: Vec<Box<dyn ContextAdapter>>,
 }
 
@@ -107,7 +107,7 @@ impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
             state: config.state,
             llm: ClawApiAsync::new(H::default(), Timer::default()),
             api_manager: config.api_manager,
-            api_usage: config.api_usage,
+            api_purpose: config.api_purpose,
             retry_policy: config.retry_policy,
             transcript: config.transcript,
             active_turn: None,
@@ -116,7 +116,7 @@ impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
             permission_policy: config.permission_policy,
             context,
             run_state: RunState::Stopped(StopReason::Ready),
-            iteration_ids: IterationIdAllocator::new(),
+            iteration_id_allocator: IterationIdAllocator::new(),
             context_adapters: config.context_adapters,
         })
     }
@@ -146,7 +146,7 @@ impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
             return Err(AgentSubmitError::Running);
         };
         tracing::debug!(name: "agent_message_accepted", previous = ?previous);
-        self.iteration_ids = IterationIdAllocator::new();
+        self.iteration_id_allocator = IterationIdAllocator::new();
         let mut turn = self.transcript.open_turn()?;
         turn.append_user(message.as_str())?;
         turn.finish_user()?;
@@ -284,10 +284,10 @@ impl<H: ClawHttp + StreamingHttp, Timer: ClawTimer> BaseAgent<H, Timer> {
             .api_manager
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get_api(self.api_usage);
+            .get_api(self.api_purpose);
         if let Some(config) = config {
             if self.llm.set_config(config).is_err() {
-                tracing::error!(name: "llm_config_invalid", usage = ?self.api_usage);
+                tracing::error!(name: "llm_config_invalid", purpose = ?self.api_purpose);
             }
         }
     }
@@ -561,7 +561,7 @@ where
                     break;
                 }
 
-                let iteration_id = self.agent.iteration_ids.next();
+                let iteration_id = self.agent.iteration_id_allocator.next();
                 self.agent.refresh_llm_config();
                 if self.agent.active_turn.is_none() {
                     yield Err(self.agent.fail(AgentError::StateInvariant));
@@ -662,6 +662,12 @@ where
                                     break;
                                 }
                             }
+                        }
+                        #[cfg(feature = "cache_profile")]
+                        IterationLoopEvent::Iteration(IterationEvent::Usage(usage)) => {
+                            yield Ok(BaseAgentEvent::Iteration(StreamPart::Delta(
+                                AgentIterationEvent::Usage(usage),
+                            )));
                         }
                         IterationLoopEvent::Iteration(IterationEvent::BeforeToolCalls(calls)) => {
                             for event in consumer.finish_content() {
