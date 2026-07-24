@@ -1,0 +1,29 @@
+{
+  "type": "function",
+  "function": {
+    "name": "subagent_run",
+    "description": "Run a subagent and wait for its result.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "Agent kind from subagent_list_spawnable."
+        },
+        "name": {
+          "type": "string",
+          "description": "Short label for the subagent."
+        },
+        "goal": {
+          "type": "string",
+          "description": "Standalone task for the subagent."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "Maximum lifetime in milliseconds."
+        }
+      },
+      "required": ["kind", "name", "goal", "timeout_ms"]
+    }
+  }
+}
