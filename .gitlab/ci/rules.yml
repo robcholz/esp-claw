@@ -22,6 +22,9 @@
 .patterns-components_common: &patterns-components_common
 - "components/common/**/*"
 
+.patterns-framework: &patterns-framework
+  - "framework/**/*"
+
 # application folder, in the alphabetic order
 .patterns-application_mcp_server_point: &patterns-application_mcp_server_point
   - "application/mcp_server_point/**/*"
@@ -87,6 +90,8 @@
     - <<: *if-mr
       changes: *patterns-components_common
     - <<: *if-mr
+      changes: *patterns-framework
+    - <<: *if-mr
       changes: *patterns-application_edge_agent
     - <<: *if-mr
       changes: *patterns-docs
@@ -120,6 +125,15 @@
     - <<: *if-trigger-job
     - <<: *if-mr
       changes: *patterns-docs
+    - when: never
+
+.rules:pre_check:framework:
+  rules:
+    - <<: *if-protected-push
+    - <<: *if-label-pre_check
+    - <<: *if-trigger-job
+    - <<: *if-mr
+      changes: *patterns-framework
     - when: never
 
 .rules:build:doc:
