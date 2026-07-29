@@ -5,8 +5,7 @@ idf_component_register(
         "include"
     REQUIRES
         claw_cap
-        claw_event_router
-        claw_im_session
+        claw_im_gateway
         esp_timer
         freertos
         console
