@@ -9,6 +9,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use claw_api::{ChatRequest, ClawApiAsync};
@@ -136,50 +137,104 @@ fn parse_ops(text: &str) -> Vec<MemoryOp> {
     let Some(array) = extract_json_array(text) else {
         return Vec::new();
     };
-    array.iter().filter_map(parse_op).collect()
+    // Deserialize one entry at a time so a single malformed object is dropped
+    // without discarding the valid ops around it.
+    array
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value::<RawOp>(entry).ok()?.into_op())
+        .collect()
 }
 
-/// Parse one op object, or `None` if it is malformed for its kind.
-fn parse_op(entry: &Value) -> Option<MemoryOp> {
-    let op = entry
-        .get("op")
-        .and_then(Value::as_str)?
-        .to_ascii_lowercase();
-    match op.as_str() {
-        "forget" => Some(MemoryOp::Forget {
-            id: parse_id(entry)?,
-        }),
-        "replace" => Some(MemoryOp::Replace {
-            id: parse_id(entry)?,
-            item: parse_item(entry)?,
-        }),
-        "add" => Some(MemoryOp::Add(parse_item(entry)?)),
-        _ => None,
+/// A single op as the model spells it, tagged by the `op` field.
+///
+/// Deserialization enforces the structural contract (object shape, field types,
+/// required `content`/`id`); the [`RawOp::into_op`] conversion applies the value
+/// rules (trimming, non-empty content/id, dropping blank tags). Unknown fields
+/// are ignored, so an irrelevant field on one variant never rejects the entry.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum RawOp {
+    /// Store a newly-distilled fact.
+    Add {
+        content: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        keywords: Vec<String>,
+    },
+    /// Replace the cited fact's content/labels.
+    Replace {
+        id: String,
+        content: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        keywords: Vec<String>,
+    },
+    /// Remove the cited fact.
+    Forget { id: String },
+}
+
+impl RawOp {
+    /// Apply the value rules, yielding `None` when they are not met (blank
+    /// `content`/`id`), so the caller drops just this entry.
+    fn into_op(self) -> Option<MemoryOp> {
+        match self {
+            RawOp::Add {
+                content,
+                tags,
+                keywords,
+            } => Some(MemoryOp::Add(clean_item(content, tags, keywords)?)),
+            RawOp::Replace {
+                id,
+                content,
+                tags,
+                keywords,
+            } => Some(MemoryOp::Replace {
+                id: clean_id(id)?,
+                item: clean_item(content, tags, keywords)?,
+            }),
+            RawOp::Forget { id } => Some(MemoryOp::Forget {
+                id: clean_id(id)?,
+            }),
+        }
     }
 }
 
-/// Read the non-empty `id` field as a [`MemoryId`], or `None`.
-fn parse_id(entry: &Value) -> Option<MemoryId> {
-    let id = entry.get("id").and_then(Value::as_str)?.trim();
-    (!id.is_empty()).then(|| MemoryId::from(id))
-}
-
-/// Read the `content`/`tags`/`keywords` fields into an [`ExtractedItem`], or
-/// `None` when `content` is missing/blank.
-fn parse_item(entry: &Value) -> Option<ExtractedItem> {
-    let content = entry.get("content").and_then(Value::as_str)?.trim();
+/// Build an [`ExtractedItem`], or `None` when `content` is blank once trimmed.
+fn clean_item(content: String, tags: Vec<String>, keywords: Vec<String>) -> Option<ExtractedItem> {
+    let content = content.trim();
     if content.is_empty() {
         return None;
     }
     Some(ExtractedItem {
         content: content.to_string(),
-        tags: string_array(entry.get("tags"))?,
-        keywords: string_array(entry.get("keywords"))?,
+        tags: clean_strings(tags),
+        keywords: clean_strings(keywords),
     })
 }
 
+/// Trim each string and drop the blanks.
+fn clean_strings(values: Vec<String>) -> Vec<String> {
+    values
+        .into_iter()
+        .filter_map(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect()
+}
+
+/// Read a non-empty (trimmed) id as a [`MemoryId`], or `None`.
+fn clean_id(id: String) -> Option<MemoryId> {
+    let id = id.trim();
+    (!id.is_empty()).then(|| MemoryId::from(id))
+}
+
 /// Pull the first top-level JSON array out of `text` (the model may wrap it in
-/// prose or a code fence). Returns its elements, or `None` if none parses.
+/// prose or a code fence), lowercasing each entry's `op` tag so the tagged
+/// [`RawOp`] match stays case-insensitive. Returns its elements, or `None` if
+/// none parses.
 fn extract_json_array(text: &str) -> Option<Vec<Value>> {
     let start = text.find('[')?;
     let end = text.rfind(']')?;
@@ -187,23 +242,127 @@ fn extract_json_array(text: &str) -> Option<Vec<Value>> {
     serde_json::from_str::<Value>(slice)
         .ok()
         .and_then(|value| match value {
-            Value::Array(items) => Some(items),
+            Value::Array(mut items) => {
+                for item in &mut items {
+                    normalize_op_tag(item);
+                }
+                Some(items)
+            }
             _ => None,
         })
 }
 
-/// Read an optional JSON string array. Missing is empty; malformed is rejected.
-fn string_array(value: Option<&Value>) -> Option<Vec<String>> {
-    let Some(value) = value else {
-        return Some(Vec::new());
+/// Lowercase the `op` tag in place when present as a string, so `RawOp`'s
+/// lowercase-only variant tags still accept `Add`/`FORGET`/etc.
+fn normalize_op_tag(entry: &mut Value) {
+    let Some(op) = entry.get_mut("op") else {
+        return;
     };
-    let items = value.as_array()?;
-    let mut strings = Vec::with_capacity(items.len());
-    for item in items {
-        let text = item.as_str()?.trim();
-        if !text.is_empty() {
-            strings.push(text.to_string());
+    if let Some(text) = op.as_str() {
+        let lowered = text.to_ascii_lowercase();
+        *op = Value::String(lowered);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(content: &str, tags: &[&str], keywords: &[&str]) -> ExtractedItem {
+        ExtractedItem {
+            content: content.to_string(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            keywords: keywords.iter().map(|k| k.to_string()).collect(),
         }
     }
-    Some(strings)
+
+    #[test]
+    fn parses_each_op_kind() {
+        let text = r#"[
+            {"op": "add", "content": "likes tea", "tags": ["pref"], "keywords": ["tea"]},
+            {"op": "replace", "id": "m1", "content": "prefers coffee"},
+            {"op": "forget", "id": "m2"}
+        ]"#;
+        assert_eq!(
+            parse_ops(text),
+            vec![
+                MemoryOp::Add(item("likes tea", &["pref"], &["tea"])),
+                MemoryOp::Replace {
+                    id: MemoryId::from("m1"),
+                    item: item("prefers coffee", &[], &[]),
+                },
+                MemoryOp::Forget {
+                    id: MemoryId::from("m2"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn op_tag_is_case_insensitive() {
+        let text = r#"[{"op": "ADD", "content": "x"}, {"op": "ForGet", "id": "m1"}]"#;
+        assert_eq!(
+            parse_ops(text),
+            vec![
+                MemoryOp::Add(item("x", &[], &[])),
+                MemoryOp::Forget {
+                    id: MemoryId::from("m1"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn tolerates_prose_around_the_array() {
+        let text = "Sure! Here you go:\n[{\"op\":\"add\",\"content\":\"y\"}]\nHope that helps.";
+        assert_eq!(parse_ops(text), vec![MemoryOp::Add(item("y", &[], &[]))]);
+    }
+
+    #[test]
+    fn skips_invalid_entries_but_keeps_valid_ones() {
+        let text = r#"[
+            {"op": "add"},
+            {"op": "add", "content": "   "},
+            {"op": "replace", "content": "no id"},
+            {"op": "forget"},
+            {"op": "unknown", "content": "z"},
+            42,
+            {"op": "add", "content": "kept", "tags": "not-an-array"},
+            {"op": "add", "content": "survivor"}
+        ]"#;
+        assert_eq!(
+            parse_ops(text),
+            vec![MemoryOp::Add(item("survivor", &[], &[]))]
+        );
+    }
+
+    #[test]
+    fn trims_content_id_and_drops_blank_labels() {
+        let text = r#"[{"op": "replace", "id": "  m1  ", "content": "  fact  ", "tags": ["  a ", "", "  "], "keywords": []}]"#;
+        assert_eq!(
+            parse_ops(text),
+            vec![MemoryOp::Replace {
+                id: MemoryId::from("m1"),
+                item: item("fact", &["a"], &[]),
+            }]
+        );
+    }
+
+    #[test]
+    fn ignores_irrelevant_fields_on_forget() {
+        // A malformed `tags` on a forget must not reject it: forget never reads it.
+        let text = r#"[{"op": "forget", "id": "m1", "tags": "oops"}]"#;
+        assert_eq!(
+            parse_ops(text),
+            vec![MemoryOp::Forget {
+                id: MemoryId::from("m1"),
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_array_yields_no_ops() {
+        assert!(parse_ops("no json here").is_empty());
+        assert!(parse_ops("{\"op\":\"add\",\"content\":\"x\"}").is_empty());
+    }
 }
