@@ -1,10 +1,11 @@
 //! Per-agent skill projection and reusable render buffers.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
+use serde::Serialize;
+
 use super::registry::{CatalogSnapshot, EmptySkillRegistry, SkillRegistry, SkillRegistryVersion};
-use super::skill::{SkillDocument, SkillError, SkillId};
+use super::skill::{Skill, SkillDocument, SkillError, SkillId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CatalogBufferKind {
@@ -77,55 +78,15 @@ impl SkillSet {
     }
 
     fn render_list_json(&mut self, snapshot: &CatalogSnapshot) {
+        let entries: Vec<SkillCatalogEntry<'_>> =
+            snapshot.skills().iter().map(SkillCatalogEntry::from).collect();
         self.catalog_buffer.clear();
-        self.catalog_buffer.push('[');
-        for (index, skill) in snapshot.skills().iter().enumerate() {
-            if index > 0 {
-                self.catalog_buffer.push(',');
-            }
-            self.catalog_buffer.push('{');
-            push_json_field(&mut self.catalog_buffer, "id", skill.id().as_str(), false);
-            push_json_field(&mut self.catalog_buffer, "name", skill.name(), true);
-            push_json_field(
-                &mut self.catalog_buffer,
-                "description",
-                skill.description(),
-                true,
-            );
-            if let Some(author) = skill.author() {
-                push_json_field(&mut self.catalog_buffer, "author", author, true);
-            }
-            push_json_field(&mut self.catalog_buffer, "file", skill.file(), true);
-            self.catalog_buffer.push_str(",\"metadata\":{");
-            let manage_mode: &'static str = skill.metadata().manage_mode().into();
-            push_json_array_field(
-                &mut self.catalog_buffer,
-                "cap_groups",
-                skill.metadata().cap_groups(),
-                false,
-            );
-            push_json_field(&mut self.catalog_buffer, "manage_mode", manage_mode, true);
-            push_json_array_field(
-                &mut self.catalog_buffer,
-                "category",
-                skill.metadata().category(),
-                true,
-            );
-            push_json_array_field(
-                &mut self.catalog_buffer,
-                "peripherals",
-                skill.metadata().peripherals(),
-                true,
-            );
-            push_json_array_field(
-                &mut self.catalog_buffer,
-                "tags",
-                skill.metadata().tags(),
-                true,
-            );
-            self.catalog_buffer.push_str("}}");
+        match serde_json::to_string(&entries) {
+            Ok(json) => self.catalog_buffer.push_str(&json),
+            // The catalog DTOs are plain borrowed data, so serialization cannot
+            // fail in practice; degrade to an empty array instead of panicking.
+            Err(_) => self.catalog_buffer.push_str("[]"),
         }
-        self.catalog_buffer.push(']');
         self.catalog_version = snapshot.version();
         self.catalog_buffer_kind = CatalogBufferKind::ListJson;
     }
@@ -145,44 +106,108 @@ impl SkillSet {
     }
 }
 
-fn push_json_field(out: &mut String, key: &str, value: &str, comma: bool) {
-    if comma {
-        out.push(',');
-    }
-    push_json_string(out, key);
-    out.push(':');
-    push_json_string(out, value);
+/// Serialized shape of one catalog entry.
+///
+/// Field declaration order is the wire contract: `serde_json` emits keys in
+/// this order, matching the golden catalog fixture. `author` is omitted when
+/// absent rather than serialized as `null`.
+#[derive(Serialize)]
+struct SkillCatalogEntry<'a> {
+    id: &'a str,
+    name: &'a str,
+    description: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<&'a str>,
+    file: &'a str,
+    metadata: SkillCatalogMetadata<'a>,
 }
 
-fn push_json_array_field(out: &mut String, key: &str, values: &[String], comma: bool) {
-    if comma {
-        out.push(',');
-    }
-    push_json_string(out, key);
-    out.push_str(":[");
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        push_json_string(out, value);
-    }
-    out.push(']');
+/// Serialized shape of a catalog entry's `metadata` object.
+#[derive(Serialize)]
+struct SkillCatalogMetadata<'a> {
+    cap_groups: &'a [String],
+    manage_mode: &'static str,
+    category: &'a [String],
+    peripherals: &'a [String],
+    tags: &'a [String],
 }
 
-fn push_json_string(out: &mut String, value: &str) {
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch.is_control() => {
-                let _ = write!(out, "\\u{:04x}", ch as u32);
-            }
-            ch => out.push(ch),
+impl<'a> From<&'a Skill> for SkillCatalogEntry<'a> {
+    fn from(skill: &'a Skill) -> Self {
+        let metadata = skill.metadata();
+        Self {
+            id: skill.id().as_str(),
+            name: skill.name(),
+            description: skill.description(),
+            author: skill.author(),
+            file: skill.file(),
+            metadata: SkillCatalogMetadata {
+                cap_groups: metadata.cap_groups(),
+                manage_mode: metadata.manage_mode().into(),
+                category: metadata.category(),
+                peripherals: metadata.peripherals(),
+                tags: metadata.tags(),
+            },
         }
     }
-    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata<'a>(cap_groups: &'a [String], empty: &'a [String]) -> SkillCatalogMetadata<'a> {
+        SkillCatalogMetadata {
+            cap_groups,
+            manage_mode: "readonly",
+            category: empty,
+            peripherals: empty,
+            tags: empty,
+        }
+    }
+
+    /// The key order is a wire contract; guard it against field reordering and
+    /// confirm serde escaping matches the previous hand-written serializer.
+    #[test]
+    fn catalog_entry_serializes_fields_in_contract_order_with_escaping() {
+        let cap_groups = vec!["cap_lua".to_string()];
+        let empty: Vec<String> = Vec::new();
+        let entry = SkillCatalogEntry {
+            id: "demo",
+            name: "demo",
+            description: "line1\nline2 \"q\" \\ tab\t",
+            author: Some("me"),
+            file: "demo/SKILL.md",
+            metadata: metadata(&cap_groups, &empty),
+        };
+
+        let json = serde_json::to_string(&entry).unwrap_or_default();
+
+        assert_eq!(
+            json,
+            r#"{"id":"demo","name":"demo","description":"line1\nline2 \"q\" \\ tab\t","author":"me","file":"demo/SKILL.md","metadata":{"cap_groups":["cap_lua"],"manage_mode":"readonly","category":[],"peripherals":[],"tags":[]}}"#
+        );
+    }
+
+    /// An absent author is omitted entirely rather than emitted as `null`.
+    #[test]
+    fn catalog_entry_omits_absent_author() {
+        let empty: Vec<String> = Vec::new();
+        let entry = SkillCatalogEntry {
+            id: "demo",
+            name: "demo",
+            description: "d",
+            author: None,
+            file: "demo/SKILL.md",
+            metadata: metadata(&empty, &empty),
+        };
+
+        let json = serde_json::to_string(&entry).unwrap_or_default();
+
+        assert!(!json.contains("author"), "absent author must not appear");
+        assert_eq!(
+            json,
+            r#"{"id":"demo","name":"demo","description":"d","file":"demo/SKILL.md","metadata":{"cap_groups":[],"manage_mode":"readonly","category":[],"peripherals":[],"tags":[]}}"#
+        );
+    }
 }
