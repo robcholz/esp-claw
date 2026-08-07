@@ -78,8 +78,11 @@ impl SkillSet {
     }
 
     fn render_list_json(&mut self, snapshot: &CatalogSnapshot) {
-        let entries: Vec<SkillCatalogEntry<'_>> =
-            snapshot.skills().iter().map(SkillCatalogEntry::from).collect();
+        let entries: Vec<SkillCatalogEntry<'_>> = snapshot
+            .skills()
+            .iter()
+            .map(SkillCatalogEntry::from)
+            .collect();
         self.catalog_buffer.clear();
         match serde_json::to_string(&entries) {
             Ok(json) => self.catalog_buffer.push_str(&json),

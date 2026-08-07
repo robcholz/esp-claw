@@ -194,9 +194,7 @@ impl RawOp {
                 id: clean_id(id)?,
                 item: clean_item(content, tags, keywords)?,
             }),
-            RawOp::Forget { id } => Some(MemoryOp::Forget {
-                id: clean_id(id)?,
-            }),
+            RawOp::Forget { id } => Some(MemoryOp::Forget { id: clean_id(id)? }),
         }
     }
 }
