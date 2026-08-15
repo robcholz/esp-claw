@@ -18,6 +18,51 @@ pub fn claw_event_router::component::Component::run<'a>(&'a mut self, claw_event
 pub fn claw_event_router::component::Component::unregister(&mut self, &mut claw_event_router::component::UnregisterContext<'_>) -> claw_event_router::component::ComponentResult<()>
 pub type claw_event_router::component::ComponentFuture<'a> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = claw_event_router::component::ComponentResult<()>> + 'a)>>
 pub type claw_event_router::component::ComponentResult<T> = core::result::Result<T, claw_event_router::component::ComponentError>
+pub mod claw_event_router::event_router
+#[non_exhaustive] pub enum claw_event_router::event_router::CleanupError
+pub claw_event_router::event_router::CleanupError::Component(claw_event_router::component::ComponentError)
+pub claw_event_router::event_router::CleanupError::ComponentAndRpc
+pub claw_event_router::event_router::CleanupError::ComponentAndRpc::component: claw_event_router::component::ComponentError
+pub claw_event_router::event_router::CleanupError::ComponentAndRpc::rpc: alloc::vec::Vec<claw_event_router::rpc::RpcError>
+pub claw_event_router::event_router::CleanupError::Rpc(alloc::vec::Vec<claw_event_router::rpc::RpcError>)
+#[non_exhaustive] pub enum claw_event_router::event_router::EventRouterError
+pub claw_event_router::event_router::EventRouterError::CleanupFailed
+pub claw_event_router::event_router::EventRouterError::CleanupFailed::cause: alloc::boxed::Box<claw_event_router::event_router::EventRouterError>
+pub claw_event_router::event_router::EventRouterError::CleanupFailed::failures: alloc::vec::Vec<claw_event_router::event_router::ComponentCleanupFailure>
+pub claw_event_router::event_router::EventRouterError::ComponentExited
+pub claw_event_router::event_router::EventRouterError::ComponentExited::id: claw_event_router::event_router::ComponentId
+pub claw_event_router::event_router::EventRouterError::ComponentFailed
+pub claw_event_router::event_router::EventRouterError::ComponentFailed::id: claw_event_router::event_router::ComponentId
+pub claw_event_router::event_router::EventRouterError::ComponentFailed::source: claw_event_router::component::ComponentError
+pub claw_event_router::event_router::EventRouterError::PolledAfterTermination
+#[non_exhaustive] pub enum claw_event_router::event_router::LoadError
+pub claw_event_router::event_router::LoadError::Component(claw_event_router::component::ComponentError)
+pub claw_event_router::event_router::LoadError::IdentifierExhausted
+pub claw_event_router::event_router::LoadError::Rollback
+pub claw_event_router::event_router::LoadError::Rollback::cleanup: alloc::boxed::Box<claw_event_router::event_router::CleanupError>
+pub claw_event_router::event_router::LoadError::Rollback::source: claw_event_router::component::ComponentError
+pub claw_event_router::event_router::LoadError::RouterTerminated
+#[non_exhaustive] pub enum claw_event_router::event_router::UnloadError
+pub claw_event_router::event_router::UnloadError::Cleanup(claw_event_router::event_router::CleanupError)
+pub claw_event_router::event_router::UnloadError::NotFound(claw_event_router::event_router::ComponentId)
+#[non_exhaustive] pub struct claw_event_router::event_router::ComponentCleanupFailure
+pub claw_event_router::event_router::ComponentCleanupFailure::error: claw_event_router::event_router::CleanupError
+pub claw_event_router::event_router::ComponentCleanupFailure::id: claw_event_router::event_router::ComponentId
+pub struct claw_event_router::event_router::ComponentId(_)
+impl claw_event_router::event_router::ComponentId
+pub const fn claw_event_router::event_router::ComponentId::value(self) -> u64
+impl core::fmt::Display for claw_event_router::event_router::ComponentId
+pub fn claw_event_router::event_router::ComponentId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_event_router::event_router::EventRouter<const N: usize, const M: usize, const Q: usize>
+impl<const N: usize, const M: usize, const Q: usize> claw_event_router::event_router::EventRouter<N, M, Q>
+pub fn claw_event_router::event_router::EventRouter<N, M, Q>::load(&mut self, alloc::boxed::Box<dyn claw_event_router::component::Component<M>>) -> core::result::Result<claw_event_router::event_router::ComponentId, claw_event_router::event_router::LoadError>
+pub fn claw_event_router::event_router::EventRouter<N, M, Q>::new(&'static claw_event_router::rpc::RpcLaneStorage<N, M, Q>) -> Self
+pub fn claw_event_router::event_router::EventRouter<N, M, Q>::unload(&mut self, claw_event_router::event_router::ComponentId) -> core::result::Result<(), claw_event_router::event_router::UnloadError>
+impl<const N: usize, const M: usize, const Q: usize> core::future::future::Future for claw_event_router::event_router::EventRouter<N, M, Q>
+pub type claw_event_router::event_router::EventRouter<N, M, Q>::Output = core::result::Result<(), claw_event_router::event_router::EventRouterError>
+pub fn claw_event_router::event_router::EventRouter<N, M, Q>::poll(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>
+impl<const N: usize, const M: usize, const Q: usize> core::ops::drop::Drop for claw_event_router::event_router::EventRouter<N, M, Q>
+pub fn claw_event_router::event_router::EventRouter<N, M, Q>::drop(&mut self)
 pub mod claw_event_router::rpc
 #[non_exhaustive] pub enum claw_event_router::rpc::RpcAddressError
 pub claw_event_router::rpc::RpcAddressError::InvalidFormat(alloc::boxed::Box<str>)
@@ -26,6 +71,7 @@ pub claw_event_router::rpc::RpcError::Address(claw_event_router::rpc::RpcAddress
 pub claw_event_router::rpc::RpcError::AlreadyRegistered(claw_event_router::rpc::RpcAddress)
 pub claw_event_router::rpc::RpcError::CompletedCallPolled
 pub claw_event_router::rpc::RpcError::DirectSelfCall(claw_event_router::rpc::RpcAddress)
+pub claw_event_router::rpc::RpcError::EndpointRevoked(claw_event_router::rpc::RpcAddress)
 pub claw_event_router::rpc::RpcError::FrameReaderClosed
 pub claw_event_router::rpc::RpcError::FrameTooLarge
 pub claw_event_router::rpc::RpcError::FrameTooLarge::capacity: usize

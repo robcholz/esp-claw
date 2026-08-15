@@ -97,10 +97,6 @@ pub struct RpcRegistry<const N: usize, const M: usize, const Q: usize> {
 /// `Q` do not propagate into components.
 pub(crate) trait RpcRegistryApi<const M: usize> {
     /// Creates an external client for this registry.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the upcoming EventRouter runtime")
-    )]
     fn client(&self) -> RpcClient;
 
     /// Registers one previously type-erased RPC endpoint.
@@ -117,11 +113,11 @@ pub(crate) trait RpcRegistryApi<const M: usize> {
     ///
     /// Returns [`RpcError::StaleRegistration`] when the token no longer owns
     /// the registered address.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the upcoming EventRouter runtime")
-    )]
     fn unregister(&self, registration: &RpcRegistration) -> RpcResult<()>;
+
+    /// Removes an owned endpoint and prevents prepared calls from polling its
+    /// handler again.
+    fn revoke(&self, registration: &RpcRegistration) -> RpcResult<()>;
 }
 
 impl<const M: usize> dyn RpcRegistryApi<M> + '_ {
@@ -315,6 +311,23 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistry<N, M, Q> {
         endpoints.remove(&registration.address);
         Ok(())
     }
+
+    pub(crate) fn revoke(&self, registration: &RpcRegistration) -> RpcResult<()> {
+        let endpoint = {
+            let mut endpoints = self.core.endpoints.borrow_mut();
+            let is_current = endpoints
+                .get(&registration.address)
+                .is_some_and(|entry| entry.endpoint_id == registration.endpoint_id);
+            if !is_current {
+                return Err(RpcError::StaleRegistration(registration.address.clone()));
+            }
+            endpoints
+                .remove(&registration.address)
+                .ok_or_else(|| RpcError::StaleRegistration(registration.address.clone()))?
+        };
+        endpoint.lifecycle.revoked.set(true);
+        Ok(())
+    }
 }
 
 impl<const N: usize, const M: usize, const Q: usize> RpcRegistryApi<M> for RpcRegistry<N, M, Q> {
@@ -330,6 +343,10 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistryApi<M> for RpcRe
     fn unregister(&self, registration: &RpcRegistration) -> RpcResult<()> {
         RpcRegistry::unregister(self, registration)
     }
+
+    fn revoke(&self, registration: &RpcRegistration) -> RpcResult<()> {
+        RpcRegistry::revoke(self, registration)
+    }
 }
 
 impl RegistryCore {
@@ -343,6 +360,10 @@ impl RegistryCore {
             return Err(RpcError::AlreadyRegistered(address));
         }
         let endpoint_id = RpcEndpointId::new(self.take_endpoint_id()?);
+        let lifecycle = Rc::new(EndpointLifecycle {
+            address: address.clone(),
+            revoked: Cell::new(false),
+        });
         let registration = RpcRegistration {
             address: address.clone(),
             endpoint_id,
@@ -353,6 +374,7 @@ impl RegistryCore {
                 endpoint_id,
                 handler,
                 descriptor,
+                lifecycle,
             },
         );
         Ok(registration)
@@ -456,6 +478,18 @@ struct EndpointEntry {
     endpoint_id: RpcEndpointId,
     handler: Rc<dyn ErasedRpcHandler>,
     descriptor: RpcMethodDescriptor,
+    lifecycle: Rc<EndpointLifecycle>,
+}
+
+struct EndpointLifecycle {
+    address: RpcAddress,
+    revoked: Cell<bool>,
+}
+
+impl EndpointLifecycle {
+    fn error(&self) -> RpcError {
+        RpcError::EndpointRevoked(self.address.clone())
+    }
 }
 
 #[derive(CopyGetters)]
@@ -472,13 +506,27 @@ impl PreparedCall {
         &mut self,
         context: &mut core::task::Context<'_>,
     ) -> core::task::Poll<RpcResult<LaneIo>> {
+        if self.endpoint.lifecycle.revoked.get() {
+            return core::task::Poll::Ready(Err(self.endpoint.lifecycle.error()));
+        }
         Pin::new(&mut self.lane).poll(context)
     }
 
     pub(crate) fn start(self, input: LaneReader, output: LaneWriter) -> RpcFuture<'static> {
         let endpoint = self.endpoint;
         let context = self.context;
-        Box::pin(async move { endpoint.handler.call(context, input, output).await })
+        Box::pin(async move {
+            let lifecycle = Rc::clone(&endpoint.lifecycle);
+            let mut handler = endpoint.handler.call(context, input, output);
+            core::future::poll_fn(move |context| {
+                if lifecycle.revoked.get() {
+                    core::task::Poll::Ready(Err(lifecycle.error()))
+                } else {
+                    handler.as_mut().poll(context)
+                }
+            })
+            .await
+        })
     }
 }
 
@@ -584,6 +632,9 @@ pub enum RpcError {
     /// An unregister token no longer identifies the current endpoint instance.
     #[error("stale RPC registration: {0}")]
     StaleRegistration(RpcAddress),
+    /// A Component unload revoked the endpoint while this call was in flight.
+    #[error("RPC endpoint was revoked: {0}")]
+    EndpointRevoked(RpcAddress),
     /// The client method marker does not match the registered typed endpoint.
     #[error("RPC signature mismatch at {address}: expected {expected}, registered {registered:?}")]
     SignatureMismatch {

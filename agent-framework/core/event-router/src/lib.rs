@@ -8,4 +8,5 @@
 //! until they require an independently reusable dependency boundary.
 
 pub mod component;
+pub mod event_router;
 pub mod rpc;

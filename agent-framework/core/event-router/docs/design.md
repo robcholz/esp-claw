@@ -466,9 +466,13 @@ mailbox 只是有状态 Component 的内部实现模式，不是 EventRouter 的
 * 移除残余 registration metadata；
 * 完成不需要等待的最终收尾。
 
-需要异步完成的 graceful shutdown、连接关闭和 flush，应当在 `run()` 收到 shutdown 后、返回之前完成。
+动态卸载采用 hard cancellation。EventRouter 可以在任意 suspension point drop
+`run()` future，因此 Component 的 run future 必须 cancellation-safe，不能依赖 future
+尾部代码一定执行。必须完成的最终资源释放放在同步 `unregister()` 或 Component 自身的
+`Drop` 中。
 
-动态卸载时，EventRouter 必须先通知 `run()` 退出并等待其完成，之后才能重新获得 `&mut Component` 并调用 `unregister()`。
+`unregister()` 返回错误时，EventRouter 保留处于 cleanup-only 状态的 Component；调用方
+可以使用同一个 ComponentId 重试 `unload()`。因此失败的 unregister 操作必须 retry-safe。
 
 ---
 
@@ -824,8 +828,8 @@ EventRouter
 * 动态注册其他 Components；
 * 管理 Component 生命周期；
 * 驱动 Component 的 `register/run/unregister`；
-* 对外暴露 RPC call 和 Event emit；
-* 管理系统级 shutdown。
+* 作为一个 `Future` 被外部 Executor poll；
+* 允许在两次 poll 之间同步 load/unload Component。
 
 构造过程：
 
@@ -852,10 +856,12 @@ EventRouter 本身不是 Platform Executor。
 * 平台 reactor；
 * 通用 task spawning。
 
-EventRouter 对外表现为一个可异步运行的 Runtime：
+EventRouter 本身实现 `Future`，不额外提供含义重复的 `run()` 方法：
 
 ```rust
-event_router.run().await
+let mut event_router = EventRouter::new(rpc_lanes);
+event_router.load(Box::new(component))?;
+(&mut event_router).await?;
 ```
 
 它由外部 Executor 驱动：
@@ -866,8 +872,8 @@ Tokio
 Custom Executor
 FreeRTOS-backed executor
 WASM executor
-        ↓
-EventRouter.run()
+        ↓ poll
+EventRouter Future
 ```
 
 所以结构是：
@@ -884,7 +890,7 @@ Components + WorkflowRuntime + RpcRegistry
 
 # 12. Component 驱动
 
-EventRouter 以“一份 Component 对应一个顶层 `run()` future”为基本模型：
+EventRouter 以“一份 Component 对应一个持久化顶层 `run()` future”为基本模型：
 
 ```text
 ComponentId
@@ -893,6 +899,10 @@ ComponentId
 ```
 
 EventRouter 只管理 Component 的顶层生命周期，不向 Component 暴露 `attach_task/unattach_task` 作为一等 API。
+
+Component future 保存在 EventRouter 的 Component entry 中，而不是保存在一次临时的
+`run()` 调用栈上。因此外层等待被 `select` 取消后，下一次 poll 会继续原 Component
+future，不会重新创建或丢失其异步状态。
 
 如果一个 Component 内部同时需要处理多个异步来源，应当在自己的 `run()` 内组织：
 
@@ -908,9 +918,6 @@ Box::pin(async move {
                 self.trigger_due(&ctx).await?;
             }
 
-            _ = ctx.shutdown() => {
-                return Ok(());
-            }
         }
     }
 })
@@ -948,22 +955,24 @@ EventRouter 只要求：
 Caller 面向的是 EventRouter 的动态 Component 管理 API：
 
 ```rust
-let id = router.load(Box::new(component)).await?;
-router.unload(id).await?;
+let id = router.load(Box::new(component))?;
+router.unload(id)?;
 ```
 
-`Component::register()` 和 `Component::unregister()` 本身仍然是同步方法；`EventRouter::load()` 和 `EventRouter::unload()` 是异步操作，因为它们负责完整的运行时生命周期。
+`EventRouter::load()` 和 `EventRouter::unload()` 都接收 `&mut self` 并同步完成生命周期变更。
+它们只能在一次 `Future::poll` 返回之后、下一次 poll 开始之前调用。Rust 的独占借用保证
+它们不会与 EventRouter 的一次 poll 同时执行。
 
 ## 动态加载
 
 ```text
-load(component).await
+load(component)
     ↓
 分配 ComponentId
     ↓
 Component::register()
     ↓
-原子提交 RPC registrations
+提交 RPC registrations
     ↓
 创建并插入 Component::run() future
     ↓
@@ -977,13 +986,11 @@ Component::register()
 ## 动态卸载
 
 ```text
-unload(component_id).await
+unload(component_id)
     ↓
-标记 Stopping，拒绝新的 RPC
+revoke Component RPC registrations，拒绝新调用并取消在途 handler 的后续 poll
     ↓
-通知 run() shutdown
-    ↓
-等待 run() 完成异步清理并返回
+drop Component::run() future，硬取消运行并释放 Component 借用
     ↓
 Component::unregister()
     ↓
@@ -992,14 +999,37 @@ Component::unregister()
 删除 Component entry
 ```
 
-EventRouter 已经在外部 Executor 中运行，因此 caller 不直接并发修改 Router 内部状态。`load/unload` 请求通过 Router command queue 提交，并由 `EventRouter::run()` 串行处理。
+如果 RPC revoke 或 `unregister()` 失败，entry 保留为 cleanup-only 状态，后续
+`unload(component_id)` 从未完成的清理步骤继续重试。该状态不再拥有 run future。
+
+普通 `RpcRegistry::unregister()` 仍允许已经准备好的调用完成；Component unload 使用更强的
+内部 revoke 语义。revoke 后，在途调用下一次被 poll 时返回 `EndpointRevoked`，不会再次
+poll handler。
+
+当任一 Component 意外结束、EventRouter 即将返回 `Ready` 时，终止清理按全局三阶段执行：
+
+```text
+revoke all Component RPC registrations
+    ↓
+drop all Component run futures
+    ↓
+unregister all Components
+```
+
+终止阶段的清理失败与原始退出原因一起返回。直接 drop EventRouter 时也执行相同的
+best-effort 清理，但 Drop 无法向调用者传播错误，因此 Component 自身的 Drop 仍是底层
+资源释放的最后保障。
+
+EventRouter 不使用 command queue，也不在内部 spawn task。运行期控制由应用显式地把
+EventRouter Future 与自己的命令来源组合；命令分支胜出时，当前 EventRouter 的临时
+poll 借用已经释放，可以直接调用 `load/unload`，然后继续 poll 同一个 EventRouter：
 
 ```text
 Caller
-    ↓ load/unload command
-EventRouter::run()
-    ↓ serial mutation
-Component table + RpcRegistry + run task set
+    ↓ poll EventRouter → Pending
+    ↓ receive application command
+    ↓ load/unload with &mut EventRouter
+    ↓ poll EventRouter again
 ```
 
 ## 动态异构 Future
@@ -1013,12 +1043,10 @@ pub type ComponentFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), ComponentError>> + 'a>>;
 ```
 
-EventRouter 内部可使用类似 `FuturesUnordered` 的 ready-queue task set，只 poll 已被唤醒的 Component future，而不是每次扫描全部 Component。
-
-外部 Executor 仍然只驱动一个：
+外部 Executor 始终只驱动一个根 Future：
 
 ```text
-EventRouter::run()
+EventRouter
 ```
 
 EventRouter 内部的动态 task set 是 Component 生命周期的调度实现细节，不向 Component 暴露通用 spawn/attach API，也不负责线程或平台级调度。

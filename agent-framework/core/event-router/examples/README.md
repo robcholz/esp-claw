@@ -9,6 +9,7 @@ These examples cover the complete RPC baseline exposed by `claw-event-router`.
 | `nested_and_lifecycle` | Calls made through `RpcContext`, call-chain metadata, direct self-call rejection, registration tokens, and unregister behavior |
 | `errors` | Duplicate registration, typed signature validation, and fixed-layout method errors |
 | `static_lanes` | Fixed `N x M` lane storage, bounded root waiters, lane backpressure, and lane reuse |
+| `component_runtime` | Explicitly polling EventRouter alongside application control, then synchronously unloading a Component between polls |
 
 Run one example from the `agent-framework` workspace root:
 
@@ -18,6 +19,7 @@ cargo run -p claw-event-router --example payload_rpc
 cargo run -p claw-event-router --example nested_and_lifecycle
 cargo run -p claw-event-router --example errors
 cargo run -p claw-event-router --example static_lanes
+cargo run -p claw-event-router --example component_runtime
 ```
 
 Compile every example without running it:
