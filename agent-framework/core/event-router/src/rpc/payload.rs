@@ -1,9 +1,9 @@
 //! Asynchronous wire-level RPC payload IO over fixed lane frames.
 
+use alloc::rc::Rc;
+use core::cell::RefCell;
 use core::marker::PhantomData;
 use core::task::{Context, Poll, Waker};
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use super::lane::{BorrowedFrame, LaneFrameKind, LaneIo, LaneReader, LaneWriter, ReservedFrame};
 use super::registry::{PreparedCall, RpcFuture};

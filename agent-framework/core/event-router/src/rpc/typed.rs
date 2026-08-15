@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use core::any::{type_name, TypeId};
 use core::future::Future;
 use core::marker::PhantomData;

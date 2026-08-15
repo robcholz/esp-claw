@@ -7,6 +7,13 @@
 //! Future workflow and runtime layers remain separate modules inside this crate
 //! until they require an independently reusable dependency boundary.
 
+#![no_std]
+
+extern crate alloc;
+
+#[cfg(test)]
+extern crate std;
+
 pub mod component;
 pub mod event_router;
 pub mod rpc;

@@ -1,11 +1,13 @@
 //! Event Router component runtime.
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::rc::Rc;
 
 use crate::component::{
     Component, ComponentError, ComponentFuture, RegisterContext, RunContext, UnregisterContext,
@@ -393,6 +395,7 @@ mod tests {
     #![allow(clippy::expect_used)]
     #![allow(missing_docs)]
 
+    use alloc::boxed::Box;
     use core::future::{pending, poll_fn, Future};
     use core::pin::Pin;
     use core::sync::atomic::{AtomicUsize, Ordering};

@@ -1,5 +1,7 @@
 //! Component lifecycle interface.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::error::Error;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -182,6 +184,8 @@ mod tests {
     #![allow(clippy::expect_used)]
     #![allow(missing_docs)]
 
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use core::future::pending;
 
     use futures_lite::future::block_on;

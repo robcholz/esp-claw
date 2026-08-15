@@ -1,11 +1,12 @@
-use core::cell::Cell;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::rc::{Rc, Weak};
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::pin::Pin;
-use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::{Rc, Weak};
 
 use getset::CopyGetters;
 
@@ -131,7 +132,7 @@ impl<const M: usize> dyn RpcRegistryApi<M> + '_ {
 }
 
 struct RegistryCore {
-    endpoints: RefCell<HashMap<RpcAddress, EndpointEntry>>,
+    endpoints: RefCell<BTreeMap<RpcAddress, EndpointEntry>>,
     next_endpoint_id: Cell<u64>,
     next_call_id: Cell<u64>,
     lanes: &'static dyn LanePool,
@@ -150,7 +151,7 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistry<N, M, Q> {
         }
         Self {
             core: Rc::new(RegistryCore {
-                endpoints: RefCell::new(HashMap::new()),
+                endpoints: RefCell::new(BTreeMap::new()),
                 next_endpoint_id: Cell::new(1),
                 next_call_id: Cell::new(1),
                 lanes,
