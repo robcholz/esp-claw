@@ -11,9 +11,6 @@
 
 extern crate alloc;
 
-#[cfg(test)]
-extern crate std;
-
 pub mod component;
 pub mod event_router;
 pub mod rpc;

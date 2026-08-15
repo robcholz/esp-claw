@@ -395,6 +395,8 @@ mod tests {
     #![allow(clippy::expect_used)]
     #![allow(missing_docs)]
 
+    extern crate std;
+
     use alloc::boxed::Box;
     use core::future::{pending, poll_fn, Future};
     use core::pin::Pin;
