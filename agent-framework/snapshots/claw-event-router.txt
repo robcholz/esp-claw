@@ -1,4 +1,23 @@
 pub mod claw_event_router
+pub mod claw_event_router::component
+#[non_exhaustive] pub enum claw_event_router::component::ComponentError
+pub claw_event_router::component::ComponentError::Lifecycle(alloc::boxed::Box<dyn core::error::Error>)
+pub claw_event_router::component::ComponentError::Rpc(claw_event_router::rpc::RpcError)
+impl claw_event_router::component::ComponentError
+pub fn claw_event_router::component::ComponentError::lifecycle(impl core::error::Error + 'static) -> Self
+pub struct claw_event_router::component::RegisterContext<'a, const M: usize>
+impl<'a, const M: usize> claw_event_router::component::RegisterContext<'a, M>
+pub fn claw_event_router::component::RegisterContext<'a, M>::register_rpc<Method, H>(&mut self, H) -> claw_event_router::component::ComponentResult<()> where Method: claw_event_router::rpc::RpcMethod, H: claw_event_router::rpc::RpcHandler<Method> + 'static
+pub struct claw_event_router::component::RunContext
+impl claw_event_router::component::RunContext
+pub fn claw_event_router::component::RunContext::rpc(&self) -> &claw_event_router::rpc::RpcClient
+pub struct claw_event_router::component::UnregisterContext<'a>
+pub trait claw_event_router::component::Component<const M: usize>
+pub fn claw_event_router::component::Component::register(&mut self, &mut claw_event_router::component::RegisterContext<'_, M>) -> claw_event_router::component::ComponentResult<()>
+pub fn claw_event_router::component::Component::run<'a>(&'a mut self, claw_event_router::component::RunContext) -> claw_event_router::component::ComponentFuture<'a>
+pub fn claw_event_router::component::Component::unregister(&mut self, &mut claw_event_router::component::UnregisterContext<'_>) -> claw_event_router::component::ComponentResult<()>
+pub type claw_event_router::component::ComponentFuture<'a> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = claw_event_router::component::ComponentResult<()>> + 'a)>>
+pub type claw_event_router::component::ComponentResult<T> = core::result::Result<T, claw_event_router::component::ComponentError>
 pub mod claw_event_router::rpc
 #[non_exhaustive] pub enum claw_event_router::rpc::RpcAddressError
 pub claw_event_router::rpc::RpcAddressError::InvalidFormat(alloc::boxed::Box<str>)

@@ -24,6 +24,7 @@ pub use frame::RpcFrame;
 pub use lane::RpcLaneStorage;
 pub use payload::{RpcPayloadFrame, RpcPayloadReader, RpcPayloadWriteFrame, RpcPayloadWriter};
 pub(crate) use registry::RpcDirection;
+pub(crate) use registry::RpcRegistryApi;
 pub use registry::{RpcClient, RpcError, RpcRegistration, RpcRegistry, RpcResult};
 pub use typed::{
     RpcHandler, RpcHandlerFuture, RpcHandlerInput, RpcHandlerOutput, RpcInputMode, RpcMessage,

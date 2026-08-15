@@ -7,4 +7,5 @@
 //! Future workflow and runtime layers remain separate modules inside this crate
 //! until they require an independently reusable dependency boundary.
 
+pub mod component;
 pub mod rpc;

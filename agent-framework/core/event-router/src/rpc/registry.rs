@@ -40,6 +40,45 @@ pub(crate) trait ErasedRpcHandler {
     ) -> RpcFuture<'a>;
 }
 
+/// Opaque, type-erased RPC endpoint accepted by [`RpcRegistryApi`].
+///
+/// Components create endpoints through their registration context; callers do
+/// not need access to the erased handler or wire descriptor stored inside.
+pub(crate) struct RpcEndpoint<const M: usize> {
+    address: RpcAddress,
+    handler: Rc<dyn ErasedRpcHandler>,
+    descriptor: RpcMethodDescriptor,
+}
+
+impl<const M: usize> RpcEndpoint<M> {
+    pub(crate) fn typed<Method, H>(handler: H) -> RpcResult<Self>
+    where
+        Method: RpcMethod,
+        H: RpcHandler<Method> + 'static,
+    {
+        const {
+            assert!(
+                size_of::<Method::Request>() <= M,
+                "RPC request message exceeds lane frame capacity"
+            );
+            assert!(
+                size_of::<Method::Response>() <= M,
+                "RPC response message exceeds lane frame capacity"
+            );
+            assert!(
+                size_of::<Method::Error>() <= M,
+                "RPC method error exceeds lane frame capacity"
+            );
+        }
+        let descriptor = RpcMethodDescriptor::for_method::<Method>()?;
+        Ok(Self {
+            address: descriptor.address().clone(),
+            handler: Rc::new(HandlerAdapter::<Method, H>::new(handler)),
+            descriptor,
+        })
+    }
+}
+
 /// Task-local registry that resolves typed RPC addresses.
 ///
 /// The registry internally shares its task-local core with clients and does
@@ -49,6 +88,50 @@ pub(crate) trait ErasedRpcHandler {
 pub struct RpcRegistry<const N: usize, const M: usize, const Q: usize> {
     core: Rc<RegistryCore>,
     storage: PhantomData<&'static RpcLaneStorage<N, M, Q>>,
+}
+
+/// Object-safe registry interface used by runtime components.
+///
+/// `M` remains part of the interface so typed endpoint frames are checked at
+/// compile time. The concrete registry's lane count `N` and waiter capacity
+/// `Q` do not propagate into components.
+pub(crate) trait RpcRegistryApi<const M: usize> {
+    /// Creates an external client for this registry.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the upcoming EventRouter runtime")
+    )]
+    fn client(&self) -> RpcClient;
+
+    /// Registers one previously type-erased RPC endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an RPC error when the address is occupied or identifiers are
+    /// exhausted.
+    fn register_endpoint(&self, endpoint: RpcEndpoint<M>) -> RpcResult<RpcRegistration>;
+
+    /// Unregisters the endpoint instance represented by `registration`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RpcError::StaleRegistration`] when the token no longer owns
+    /// the registered address.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the upcoming EventRouter runtime")
+    )]
+    fn unregister(&self, registration: &RpcRegistration) -> RpcResult<()>;
+}
+
+impl<const M: usize> dyn RpcRegistryApi<M> + '_ {
+    pub(crate) fn register_rpc<Method, H>(&self, handler: H) -> RpcResult<RpcRegistration>
+    where
+        Method: RpcMethod,
+        H: RpcHandler<Method> + 'static,
+    {
+        self.register_endpoint(RpcEndpoint::<M>::typed::<Method, H>(handler)?)
+    }
 }
 
 struct RegistryCore {
@@ -209,27 +292,8 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistry<N, M, Q> {
         Method: RpcMethod,
         H: RpcHandler<Method> + 'static,
     {
-        const {
-            assert!(
-                size_of::<Method::Request>() <= M,
-                "RPC request message exceeds lane frame capacity"
-            );
-            assert!(
-                size_of::<Method::Response>() <= M,
-                "RPC response message exceeds lane frame capacity"
-            );
-            assert!(
-                size_of::<Method::Error>() <= M,
-                "RPC method error exceeds lane frame capacity"
-            );
-        }
-        let descriptor = RpcMethodDescriptor::for_method::<Method>()?;
-        let address = descriptor.address().clone();
-        self.core.insert_handler(
-            address,
-            Rc::new(HandlerAdapter::<Method, H>::new(handler)),
-            descriptor,
-        )
+        let registry: &dyn RpcRegistryApi<M> = self;
+        registry.register_rpc::<Method, H>(handler)
     }
 
     /// Unregisters the exact endpoint instance represented by `registration`.
@@ -250,6 +314,21 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistry<N, M, Q> {
         }
         endpoints.remove(&registration.address);
         Ok(())
+    }
+}
+
+impl<const N: usize, const M: usize, const Q: usize> RpcRegistryApi<M> for RpcRegistry<N, M, Q> {
+    fn client(&self) -> RpcClient {
+        RpcRegistry::client(self)
+    }
+
+    fn register_endpoint(&self, endpoint: RpcEndpoint<M>) -> RpcResult<RpcRegistration> {
+        self.core
+            .insert_handler(endpoint.address, endpoint.handler, endpoint.descriptor)
+    }
+
+    fn unregister(&self, registration: &RpcRegistration) -> RpcResult<()> {
+        RpcRegistry::unregister(self, registration)
     }
 }
 
