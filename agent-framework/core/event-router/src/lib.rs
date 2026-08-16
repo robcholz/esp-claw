@@ -14,3 +14,4 @@ extern crate alloc;
 pub mod component;
 pub mod event_router;
 pub mod rpc;
+pub mod workflow;
