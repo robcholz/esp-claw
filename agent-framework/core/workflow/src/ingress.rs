@@ -69,7 +69,7 @@ struct InternalEmitHeader {
 /// either the Event ID or opaque Event payload.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Immutable, IntoBytes, KnownLayout, PartialEq, Eq, TryFromBytes)]
-pub(super) struct InternalEmitFrame<const M: usize> {
+pub struct InternalEmitFrame<const M: usize> {
     bytes: [u8; M],
 }
 
@@ -146,7 +146,7 @@ impl<const M: usize> InternalEmitFrame<M> {
     }
 
     /// Decodes this frame as the required first Header frame.
-    pub fn header(&self) -> Result<EmitHeader, EmitRejection> {
+    pub(super) fn header(&self) -> Result<EmitHeader, EmitRejection> {
         let (header, data) = self.decode(EmitRejection::InvalidHeader)?;
         if header.kind != InternalEmitFrameKind::Header || header.data_length != 0 {
             return Err(EmitRejection::InvalidHeader);
@@ -408,7 +408,7 @@ impl EmitRejection {
 /// Fixed-layout Method error returned by `internal.emit`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Immutable, IntoBytes, KnownLayout, PartialEq, Eq, TryFromBytes)]
-pub(super) struct EmitErrorFrame {
+pub struct EmitErrorFrame {
     code: u8,
 }
 
@@ -428,8 +428,8 @@ impl EmitErrorFrame {
     }
 }
 
-/// The unique typed RPC used by all [`EventEmitter`] instances.
-pub(super) struct InternalEmit<const M: usize>;
+/// The unique typed RPC used by all [`crate::EventEmitter`] instances.
+pub struct InternalEmit<const M: usize>;
 
 impl<const M: usize> RpcMethod for InternalEmit<M> {
     const ADDRESS: &'static str = "internal.emit";

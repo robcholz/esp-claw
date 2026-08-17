@@ -4,43 +4,98 @@
 
 extern crate alloc;
 
+mod workflow;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use claw_rpc::RpcLaneStorage;
-use claw_workflow::{WorkflowRuntime, WorkflowRuntimeView};
+use claw_workflow::integration::WorkflowRuntimeView;
 
+use workflow::WorkflowComponent;
+
+pub use claw_interface::{ClawFile, ClawFs, FsError, MemFs};
 pub use claw_router::{
     CleanupError, Component, ComponentCleanupFailure, ComponentError, ComponentFuture, ComponentId,
     ComponentResult, LoadError, RegisterContext, Router, RouterError, RunContext, UnloadError,
     UnregisterContext,
 };
-pub use claw_workflow::{WorkflowDefinition, WorkflowInfo};
+pub use claw_rpc::{
+    RpcAddress, RpcAddressError, RpcCallId, RpcClient, RpcContext, RpcEndpointId, RpcError,
+    RpcFrame, RpcGroup, RpcGroupError, RpcHandler, RpcHandlerFuture, RpcHandlerInput,
+    RpcHandlerOutput, RpcInputMode, RpcLaneStorage, RpcMessage, RpcMethod, RpcMulticastBranch,
+    RpcOutputMode, RpcPayloadFrame, RpcPayloadReader, RpcPayloadWriteFrame, RpcPayloadWriter,
+    RpcRegistration, RpcRegistry, RpcResult, RpcStream, RpcUnaryCall, Streaming, Unary,
+};
+pub use claw_workflow::{
+    EmitError, EmitRejection, Event, EventEmitter, EventId, EventIdError, EventInputMode, Rule,
+    RuleError, WorkflowClient, WorkflowControlError, WorkflowControlRejection, WorkflowDefinition,
+    WorkflowDefinitionError, WorkflowExecutionError, WorkflowFailure, WorkflowId, WorkflowIdError,
+    WorkflowInfo, WorkflowLoadError, WorkflowUnloadError,
+};
+
+/// Failure while constructing Event Router and restoring durable Workflows.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum EventRouterCreateError {
+    /// The configured Workflow persistence directory is empty.
+    #[error("Workflow persistence directory cannot be empty")]
+    InvalidPersistenceDirectory,
+    /// A filesystem operation failed while initializing or restoring Workflows.
+    #[error(transparent)]
+    Persistence(#[from] FsError),
+    /// One persisted file did not contain a valid Workflow JSON document.
+    #[error("invalid persisted Workflow {path}: {rejection:?}")]
+    InvalidPersistedWorkflow {
+        /// Persistence path containing invalid data.
+        path: alloc::string::String,
+        /// Workflow validation failure.
+        rejection: WorkflowControlRejection,
+    },
+    /// A persisted file name did not match its JSON Workflow ID.
+    #[error("persisted Workflow path does not match its ID: {0}")]
+    MismatchedPersistedWorkflow(alloc::string::String),
+    /// A Component lifecycle failure prevented Event Router construction.
+    #[error(transparent)]
+    Component(#[from] LoadError),
+}
 
 /// Event routing composition of a [`Router`] and its internal Workflow Runtime.
 ///
-/// Construction loads the Workflow Runtime as the first Component, which
-/// installs the unique `internal.emit` endpoint. Additional Components use the
-/// same lifecycle and cooperative polling model as the underlying Router.
+/// Construction wraps the Workflow Runtime in Event Router's private Component
+/// adapter and loads that adapter first. It installs the unique `internal.emit`
+/// endpoint. Additional Components use the same lifecycle and cooperative
+/// polling model as the underlying Router.
 pub struct EventRouter<const N: usize, const M: usize, const Q: usize> {
     router: Router<N, M, Q>,
     workflow: WorkflowRuntimeView,
 }
 
 impl<const N: usize, const M: usize, const Q: usize> EventRouter<N, M, Q> {
-    /// Creates an Event Router with its mandatory Workflow Runtime.
+    /// Creates an Event Router backed by a statically dispatched filesystem.
+    ///
+    /// Persisted Workflow JSON is restored from `persistence_directory` before
+    /// the internal Workflow Component is registered.
     ///
     /// # Errors
     ///
-    /// Returns an error when the internal Workflow Runtime cannot be loaded.
-    pub fn new(lanes: &'static RpcLaneStorage<N, M, Q>) -> Result<Self, LoadError> {
+    /// Returns an error when the persistence directory cannot be initialized,
+    /// a persisted Workflow is invalid, or the internal Component cannot be
+    /// loaded.
+    pub fn new<Filesystem>(
+        lanes: &'static RpcLaneStorage<N, M, Q>,
+        filesystem: &'static Filesystem,
+        persistence_directory: impl Into<alloc::string::String>,
+    ) -> Result<Self, EventRouterCreateError>
+    where
+        Filesystem: ClawFs,
+    {
         let mut router = Router::new(lanes);
-        let workflow_runtime = WorkflowRuntime::new();
-        let workflow = workflow_runtime.view();
-        router.load(Box::new(workflow_runtime))?;
+        let workflow_component = WorkflowComponent::new(filesystem, persistence_directory.into())?;
+        let workflow = workflow_component.view();
+        router.load(Box::new(workflow_component))?;
         Ok(Self { router, workflow })
     }
 
@@ -94,10 +149,9 @@ mod tests {
     use core::future::pending;
 
     use super::{
-        Component, ComponentFuture, ComponentResult, EventRouter, RegisterContext, RunContext,
-        UnregisterContext,
+        Component, ComponentFuture, ComponentResult, EventRouter, MemFs, RegisterContext,
+        RpcLaneStorage, RunContext, UnregisterContext,
     };
-    use claw_rpc::RpcLaneStorage;
 
     const FRAME_SIZE: usize = 64;
 
@@ -126,7 +180,9 @@ mod tests {
     #[test]
     fn event_router_composes_router_and_workflow_runtime() {
         let lanes = Box::leak(Box::new(RpcLaneStorage::<4, FRAME_SIZE, 4>::new()));
-        let mut event_router = EventRouter::new(lanes).expect("create Event Router");
+        let filesystem = Box::leak(Box::new(MemFs::new()));
+        let mut event_router =
+            EventRouter::new(lanes, filesystem, "workflows").expect("create Event Router");
         let registered = Rc::new(Cell::new(false));
 
         assert!(event_router.workflow_definitions().is_empty());

@@ -1,4 +1,4 @@
-//! Drive the complete Event Router and observe an unmatched Event ingress.
+//! Usage: emit a typed Event and inspect immutable Workflow state.
 
 use std::cell::Cell;
 use std::future::{pending, poll_fn, Future};
@@ -7,17 +7,24 @@ use std::rc::Rc;
 use std::task::Poll;
 
 use claw_event_router::{
-    Component, ComponentError, ComponentFuture, ComponentResult, EventRouter, RegisterContext,
-    RunContext, UnregisterContext, WorkflowInfo,
+    Component, ComponentError, ComponentFuture, ComponentResult, Event, EventEmitter, EventRouter,
+    MemFs, RegisterContext, RpcFrame, RpcLaneStorage, RpcMethod, RunContext, Unary,
+    UnregisterContext, WorkflowClient, WorkflowInfo,
 };
-use claw_rpc::{RpcLaneStorage, Unary};
-use claw_workflow::{Event, EventEmitter};
 use static_cell::ConstStaticCell;
 
 const FRAME_SIZE: usize = 256;
 
-static RPC_LANES: ConstStaticCell<RpcLaneStorage<1, FRAME_SIZE, 2>> =
+static RPC_LANES: ConstStaticCell<RpcLaneStorage<3, FRAME_SIZE, 3>> =
     ConstStaticCell::new(RpcLaneStorage::new());
+
+const WORKFLOW_JSON: &str = r#"{
+    "id": "gateway-message-recorder",
+    "match": { "event": "gateway.message.received" },
+    "steps": [
+        { "call": "example.record-message" }
+    ]
+}"#;
 
 struct GatewayMessageReceived;
 
@@ -30,7 +37,19 @@ impl Event for GatewayMessageReceived {
 #[derive(Default)]
 struct GatewayState {
     event_accepted: Cell<bool>,
+    recorded: Cell<Option<[u8; 4]>>,
     unregistered: Cell<bool>,
+}
+
+struct RecordMessage;
+
+impl RpcMethod for RecordMessage {
+    const ADDRESS: &'static str = "example.record-message";
+    type Request = [u8; 4];
+    type Response = ();
+    type Error = ();
+    type Input = Unary;
+    type Output = Unary;
 }
 
 struct Gateway {
@@ -38,12 +57,23 @@ struct Gateway {
 }
 
 impl Component<FRAME_SIZE> for Gateway {
-    fn register(&mut self, _context: &mut RegisterContext<'_, FRAME_SIZE>) -> ComponentResult<()> {
-        Ok(())
+    fn register(&mut self, context: &mut RegisterContext<'_, FRAME_SIZE>) -> ComponentResult<()> {
+        let state = Rc::clone(&self.state);
+        context.register_rpc::<RecordMessage, _>(move |_context, request: RpcFrame<[u8; 4]>| {
+            let state = Rc::clone(&state);
+            async move {
+                state.recorded.set(Some(*request.view()?));
+                Ok(Ok(()))
+            }
+        })
     }
 
     fn run<'a>(&'a mut self, context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
         Box::pin(async move {
+            WorkflowClient::<FRAME_SIZE>::new(context.rpc().clone())
+                .load(WORKFLOW_JSON)
+                .await
+                .map_err(ComponentError::lifecycle)?;
             EventEmitter::<FRAME_SIZE>::new(context.rpc().clone())
                 .emit::<GatewayMessageReceived>([1, 2, 3, 4])
                 .await
@@ -69,10 +99,9 @@ fn assert_idle(info: &WorkflowInfo) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
     let state = Rc::new(GatewayState::default());
-    let mut event_router = EventRouter::new(RPC_LANES.take())?;
+    let filesystem = Box::leak(Box::new(MemFs::new()));
+    let mut event_router = EventRouter::new(RPC_LANES.take(), filesystem, "workflows")?;
 
-    // Workflow control RPC is the next layer. Until it is implemented, the
-    // public composition starts with an empty definition catalog.
     assert!(event_router.workflow_definitions().is_empty());
     assert_idle(&event_router.workflow_info());
 
@@ -84,7 +113,10 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
         if let Poll::Ready(result) = Pin::new(&mut event_router).poll(context) {
             return Poll::Ready(result);
         }
-        if state.event_accepted.get() {
+        if state.event_accepted.get()
+            && state.recorded.get().is_some()
+            && event_router.workflow_info().completed_count == 1
+        {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -92,12 +124,14 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
     })
     .await?;
 
-    // An unmatched Event is consumed successfully and creates no execution.
-    assert!(event_router.workflow_definitions().is_empty());
-    assert_idle(&event_router.workflow_info());
+    assert_eq!(state.recorded.get(), Some([1, 2, 3, 4]));
+    assert_eq!(event_router.workflow_definitions().len(), 1);
+    let info = event_router.workflow_info();
+    assert_eq!(info.completed_count, 1);
+    assert_eq!(info.failed_count, 0);
 
     event_router.unload(gateway)?;
     assert!(state.unregistered.get());
-    println!("unmatched Event accepted; no Workflow execution was created");
+    println!("Workflow loaded from JSON; matching Event reached its RPC step");
     Ok(())
 }

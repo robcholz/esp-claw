@@ -1,4 +1,6 @@
 pub mod claw_event_router
+pub use claw_event_router::ClawFile
+pub use claw_event_router::ClawFs
 pub use claw_event_router::CleanupError
 pub use claw_event_router::Component
 pub use claw_event_router::ComponentCleanupFailure
@@ -6,19 +8,79 @@ pub use claw_event_router::ComponentError
 pub use claw_event_router::ComponentFuture
 pub use claw_event_router::ComponentId
 pub use claw_event_router::ComponentResult
+pub use claw_event_router::EmitError
+pub use claw_event_router::EmitRejection
+pub use claw_event_router::Event
+pub use claw_event_router::EventEmitter
+pub use claw_event_router::EventId
+pub use claw_event_router::EventIdError
+pub use claw_event_router::EventInputMode
+pub use claw_event_router::FsError
 pub use claw_event_router::LoadError
+pub use claw_event_router::MemFs
 pub use claw_event_router::RegisterContext
 pub use claw_event_router::Router
 pub use claw_event_router::RouterError
+pub use claw_event_router::RpcAddress
+pub use claw_event_router::RpcAddressError
+pub use claw_event_router::RpcCallId
+pub use claw_event_router::RpcClient
+pub use claw_event_router::RpcContext
+pub use claw_event_router::RpcEndpointId
+pub use claw_event_router::RpcError
+pub use claw_event_router::RpcFrame
+pub use claw_event_router::RpcGroup
+pub use claw_event_router::RpcGroupError
+pub use claw_event_router::RpcHandler
+pub use claw_event_router::RpcHandlerFuture
+pub use claw_event_router::RpcHandlerInput
+pub use claw_event_router::RpcHandlerOutput
+pub use claw_event_router::RpcInputMode
+pub use claw_event_router::RpcLaneStorage
+pub use claw_event_router::RpcMessage
+pub use claw_event_router::RpcMethod
+pub use claw_event_router::RpcMulticastBranch
+pub use claw_event_router::RpcOutputMode
+pub use claw_event_router::RpcPayloadFrame
+pub use claw_event_router::RpcPayloadReader
+pub use claw_event_router::RpcPayloadWriteFrame
+pub use claw_event_router::RpcPayloadWriter
+pub use claw_event_router::RpcRegistration
+pub use claw_event_router::RpcRegistry
+pub use claw_event_router::RpcResult
+pub use claw_event_router::RpcStream
+pub use claw_event_router::RpcUnaryCall
+pub use claw_event_router::Rule
+pub use claw_event_router::RuleError
 pub use claw_event_router::RunContext
+pub use claw_event_router::Streaming
+pub use claw_event_router::Unary
 pub use claw_event_router::UnloadError
 pub use claw_event_router::UnregisterContext
+pub use claw_event_router::WorkflowClient
+pub use claw_event_router::WorkflowControlError
+pub use claw_event_router::WorkflowControlRejection
 pub use claw_event_router::WorkflowDefinition
+pub use claw_event_router::WorkflowDefinitionError
+pub use claw_event_router::WorkflowExecutionError
+pub use claw_event_router::WorkflowFailure
+pub use claw_event_router::WorkflowId
+pub use claw_event_router::WorkflowIdError
 pub use claw_event_router::WorkflowInfo
+pub use claw_event_router::WorkflowLoadError
+pub use claw_event_router::WorkflowUnloadError
+#[non_exhaustive] pub enum claw_event_router::EventRouterCreateError
+pub claw_event_router::EventRouterCreateError::Component(claw_router::router::LoadError)
+pub claw_event_router::EventRouterCreateError::InvalidPersistedWorkflow
+pub claw_event_router::EventRouterCreateError::InvalidPersistedWorkflow::path: alloc::string::String
+pub claw_event_router::EventRouterCreateError::InvalidPersistedWorkflow::rejection: claw_workflow::control::WorkflowControlRejection
+pub claw_event_router::EventRouterCreateError::InvalidPersistenceDirectory
+pub claw_event_router::EventRouterCreateError::MismatchedPersistedWorkflow(alloc::string::String)
+pub claw_event_router::EventRouterCreateError::Persistence(claw_interface::fs::FsError)
 pub struct claw_event_router::EventRouter<const N: usize, const M: usize, const Q: usize>
 impl<const N: usize, const M: usize, const Q: usize> claw_event_router::EventRouter<N, M, Q>
 pub fn claw_event_router::EventRouter<N, M, Q>::load(&mut self, component: alloc::boxed::Box<dyn claw_router::component::Component<M>>) -> core::result::Result<claw_router::router::ComponentId, claw_router::router::LoadError>
-pub fn claw_event_router::EventRouter<N, M, Q>::new(lanes: &'static claw_rpc::lane::RpcLaneStorage<N, M, Q>) -> core::result::Result<Self, claw_router::router::LoadError>
+pub fn claw_event_router::EventRouter<N, M, Q>::new<Filesystem>(lanes: &'static claw_rpc::lane::RpcLaneStorage<N, M, Q>, filesystem: &'static Filesystem, persistence_directory: impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, claw_event_router::EventRouterCreateError> where Filesystem: claw_interface::fs::ClawFs
 pub fn claw_event_router::EventRouter<N, M, Q>::unload(&mut self, id: claw_router::router::ComponentId) -> core::result::Result<(), claw_router::router::UnloadError>
 pub fn claw_event_router::EventRouter<N, M, Q>::workflow_definitions(&self) -> alloc::vec::Vec<claw_workflow::definition::WorkflowDefinition>
 pub fn claw_event_router::EventRouter<N, M, Q>::workflow_info(&self) -> claw_workflow::runtime::WorkflowInfo

@@ -11,17 +11,12 @@ use core::task::{Context, Poll, Waker};
 
 use super::event::EmitRejection;
 use super::ingress::{EmitErrorFrame, InternalEmit, InternalEmitFrame, InternalEmitRequest};
-use claw_router::{
-    Component, ComponentFuture, ComponentResult, RegisterContext, RunContext, UnregisterContext,
-};
 use claw_rpc::{
-    RpcClient, RpcContext, RpcError, RpcFrame, RpcMulticastBranch, RpcPayloadReader,
+    RpcClient, RpcContext, RpcError, RpcFrame, RpcHandler, RpcMulticastBranch, RpcPayloadReader,
     RpcPayloadWriter, RpcResult, RpcStream,
 };
 
-use super::{EventId, WorkflowDefinition, WorkflowId};
-#[cfg(test)]
-use super::{WorkflowLoadError, WorkflowUnloadError};
+use super::{EventId, WorkflowDefinition, WorkflowId, WorkflowLoadError, WorkflowUnloadError};
 
 type WorkflowDriver = Pin<Box<dyn Future<Output = Result<(), WorkflowExecutionError>> + 'static>>;
 
@@ -110,6 +105,39 @@ impl RuntimeShared {
         self.state.borrow().definitions.clone()
     }
 
+    fn contains(&self, workflow_id: &WorkflowId) -> bool {
+        self.state
+            .borrow()
+            .definitions
+            .iter()
+            .any(|definition| definition.id() == workflow_id)
+    }
+
+    fn load(&self, definition: WorkflowDefinition) -> Result<(), WorkflowLoadError> {
+        let mut state = self.state.borrow_mut();
+        if state
+            .definitions
+            .iter()
+            .any(|loaded| loaded.id() == definition.id())
+        {
+            return Err(WorkflowLoadError::DuplicateId(definition.id().clone()));
+        }
+        state.definitions.push(definition);
+        Ok(())
+    }
+
+    fn unload(&self, workflow_id: &WorkflowId) -> Result<WorkflowDefinition, WorkflowUnloadError> {
+        let mut state = self.state.borrow_mut();
+        let Some(index) = state
+            .definitions
+            .iter()
+            .position(|definition| definition.id() == workflow_id)
+        else {
+            return Err(WorkflowUnloadError::NotFound(workflow_id.clone()));
+        };
+        Ok(state.definitions.remove(index))
+    }
+
     fn matching_plans(&self, event_id: &EventId) -> Vec<WorkflowPlan> {
         self.state
             .borrow()
@@ -182,13 +210,42 @@ pub struct WorkflowInfo {
     pub last_failure: Option<WorkflowFailure>,
 }
 
-#[doc(hidden)]
+/// Shared read-only view of a [`WorkflowRuntime`].
 #[derive(Clone)]
 pub struct WorkflowRuntimeView {
     shared: Rc<RuntimeShared>,
 }
 
+/// Shared mutation handle reserved for Event Router's control adapter.
+#[derive(Clone)]
+pub struct WorkflowRuntimeControl {
+    shared: Rc<RuntimeShared>,
+}
+
+impl WorkflowRuntimeControl {
+    /// Returns whether a Workflow ID is currently loaded.
+    #[must_use]
+    pub fn contains(&self, workflow_id: &WorkflowId) -> bool {
+        self.shared.contains(workflow_id)
+    }
+
+    /// Loads a validated Workflow definition.
+    pub fn load(&self, definition: WorkflowDefinition) -> Result<(), WorkflowLoadError> {
+        self.shared.load(definition)
+    }
+
+    /// Unloads one Workflow definition without cancelling running executions.
+    pub fn unload(
+        &self,
+        workflow_id: &WorkflowId,
+    ) -> Result<WorkflowDefinition, WorkflowUnloadError> {
+        self.shared.unload(workflow_id)
+    }
+}
+
 impl WorkflowRuntimeView {
+    /// Returns loaded Workflow definitions in load order.
+    #[must_use]
     pub fn definitions(&self) -> Vec<WorkflowDefinition> {
         self.shared.definitions()
     }
@@ -202,6 +259,8 @@ impl WorkflowRuntimeView {
             .collect()
     }
 
+    /// Returns current Workflow execution counters and the latest failure.
+    #[must_use]
     pub fn info(&self) -> WorkflowInfo {
         WorkflowInfo {
             completed_count: self.shared.completed_count.get(),
@@ -213,7 +272,6 @@ impl WorkflowRuntimeView {
 }
 
 /// Runtime owner of loaded definitions and active Workflow executions.
-#[doc(hidden)]
 pub struct WorkflowRuntime {
     shared: Rc<RuntimeShared>,
     running: VecDeque<WorkflowExecution>,
@@ -240,10 +298,40 @@ impl WorkflowRuntime {
         }
     }
 
+    /// Creates a read-only view backed by this Runtime's shared state.
+    #[must_use]
     pub fn view(&self) -> WorkflowRuntimeView {
         WorkflowRuntimeView {
             shared: Rc::clone(&self.shared),
         }
+    }
+
+    /// Creates the mutation handle used by Event Router's control adapter.
+    #[must_use]
+    pub fn control(&self) -> WorkflowRuntimeControl {
+        WorkflowRuntimeControl {
+            shared: Rc::clone(&self.shared),
+        }
+    }
+
+    /// Creates the handler for Event Router's unique Event-ingress RPC.
+    pub fn ingress_handler<const M: usize>(&self) -> impl RpcHandler<InternalEmit<M>> + 'static {
+        let shared = Rc::clone(&self.shared);
+        move |rpc_context: RpcContext, frames: RpcStream<RpcFrame<InternalEmitFrame<M>>>| {
+            let shared = Rc::clone(&shared);
+            async move { handle_emit::<M>(shared, rpc_context, frames).await }
+        }
+    }
+
+    /// Makes the Runtime ready to execute Workflows through `client`.
+    pub fn start(&mut self, client: RpcClient) {
+        self.shared.set_execution_client(client);
+    }
+
+    /// Cancels active executions and releases the execution client.
+    pub fn stop(&mut self) {
+        self.running.clear();
+        self.shared.reset_run_state();
     }
 
     #[cfg(test)]
@@ -254,16 +342,7 @@ impl WorkflowRuntime {
     /// Returns [`WorkflowLoadError::DuplicateId`] when the ID is already
     /// loaded.
     pub(crate) fn load(&mut self, definition: WorkflowDefinition) -> Result<(), WorkflowLoadError> {
-        let mut state = self.shared.state.borrow_mut();
-        if state
-            .definitions
-            .iter()
-            .any(|loaded| loaded.id() == definition.id())
-        {
-            return Err(WorkflowLoadError::DuplicateId(definition.id().clone()));
-        }
-        state.definitions.push(definition);
-        Ok(())
+        self.shared.load(definition)
     }
 
     #[cfg(test)]
@@ -276,15 +355,7 @@ impl WorkflowRuntime {
         &mut self,
         workflow_id: &WorkflowId,
     ) -> Result<WorkflowDefinition, WorkflowUnloadError> {
-        let mut state = self.shared.state.borrow_mut();
-        let Some(index) = state
-            .definitions
-            .iter()
-            .position(|definition| definition.id() == workflow_id)
-        else {
-            return Err(WorkflowUnloadError::NotFound(workflow_id.clone()));
-        };
-        Ok(state.definitions.remove(index))
+        self.shared.unload(workflow_id)
     }
 
     #[cfg(test)]
@@ -322,7 +393,7 @@ impl WorkflowRuntime {
         self.shared.last_failure.borrow().clone()
     }
 
-    fn poll_running(&mut self, context: &mut Context<'_>) -> Poll<ComponentResult<()>> {
+    fn poll_running(&mut self, context: &mut Context<'_>) -> Poll<()> {
         self.running
             .extend(self.shared.take_pending(context.waker()));
         let turn_count = self.running.len();
@@ -363,26 +434,11 @@ impl Default for WorkflowRuntime {
     }
 }
 
-impl<const M: usize> Component<M> for WorkflowRuntime {
-    fn register(&mut self, context: &mut RegisterContext<'_, M>) -> ComponentResult<()> {
-        let shared = Rc::clone(&self.shared);
-        context.register_rpc::<InternalEmit<M>, _>(move |rpc_context, frames| {
-            let shared = Rc::clone(&shared);
-            async move { handle_emit::<M>(shared, rpc_context, frames).await }
-        })
-    }
+impl Future for WorkflowRuntime {
+    type Output = ();
 
-    fn run<'a>(&'a mut self, context: RunContext<M>) -> ComponentFuture<'a> {
-        self.shared.set_execution_client(context.rpc().clone());
-        Box::pin(core::future::poll_fn(move |context| {
-            self.poll_running(context)
-        }))
-    }
-
-    fn unregister(&mut self, _context: &mut UnregisterContext<'_>) -> ComponentResult<()> {
-        self.running.clear();
-        self.shared.reset_run_state();
-        Ok(())
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().poll_running(context)
     }
 }
 
@@ -613,11 +669,11 @@ mod tests {
         EmitError, EmitRejection, Event, EventEmitter, EventId, Rule, WorkflowDefinition,
         WorkflowId, WorkflowLoadError, WorkflowUnloadError,
     };
-    use claw_router::{Component, RegisterContext, RunContext};
     use claw_rpc::{
-        RpcAddress, RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, RpcRegistryApi, RpcStream,
-        Streaming, Unary,
+        RpcAddress, RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, RpcStream, Streaming, Unary,
     };
+
+    use super::InternalEmit;
 
     fn event_id(value: &str) -> EventId {
         EventId::try_from(value).expect("valid test Event ID")
@@ -638,6 +694,15 @@ mod tests {
             steps.iter().map(|step| address(step)).collect(),
         )
         .expect("valid test Workflow definition")
+    }
+
+    fn register_runtime<const N: usize, const M: usize, const Q: usize>(
+        runtime: &WorkflowRuntime,
+        registry: &RpcRegistry<N, M, Q>,
+    ) {
+        registry
+            .register::<InternalEmit<M>, _>(runtime.ingress_handler::<M>())
+            .expect("register Workflow Runtime ingress");
     }
 
     #[test]
@@ -797,7 +862,6 @@ mod tests {
 
         let lanes = Box::leak(Box::new(RpcLaneStorage::<4, FRAME_SIZE, 4>::new()));
         let registry = RpcRegistry::new(lanes);
-        let registry_api: &dyn RpcRegistryApi<FRAME_SIZE> = &registry;
         let recorded = Rc::new(RefCell::new(None));
 
         registry
@@ -826,21 +890,14 @@ mod tests {
                 &[AddOne::ADDRESS, Record::ADDRESS],
             ))
             .expect("load Workflow");
-        let mut registrations = alloc::vec::Vec::new();
-        runtime
-            .register(&mut RegisterContext::new(registry_api, &mut registrations))
-            .expect("register Workflow Runtime");
-
-        let mut run = <WorkflowRuntime as Component<FRAME_SIZE>>::run(
-            &mut runtime,
-            RunContext::new(registry.client()),
-        );
+        register_runtime(&runtime, &registry);
+        runtime.start(registry.client());
         let emitter = EventEmitter::<FRAME_SIZE>::new(registry.client());
         let mut emit = Box::pin(emitter.emit::<RuntimeEvent>(41_u32.to_le_bytes()));
         let mut emit_complete = false;
         let mut polls_after_delivery = 0usize;
         block_on(poll_fn(|context| {
-            assert!(Pin::new(&mut run).poll(context).is_pending());
+            assert!(Pin::new(&mut runtime).poll(context).is_pending());
             if !emit_complete {
                 if let Poll::Ready(result) = Pin::new(&mut emit).poll(context) {
                     result.expect("emit Event");
@@ -859,8 +916,6 @@ mod tests {
             }
             Poll::Pending
         }));
-        drop(run);
-
         assert_eq!(recorded.take(), Some(42));
         let info = view.info();
         assert_eq!(info.completed_count, 1);
@@ -873,7 +928,6 @@ mod tests {
 
         let lanes = Box::leak(Box::new(RpcLaneStorage::<3, FRAME_SIZE, 3>::new()));
         let registry = RpcRegistry::new(lanes);
-        let registry_api: &dyn RpcRegistryApi<FRAME_SIZE> = &registry;
         let alpha = Rc::new(RefCell::new(None));
         let beta = Rc::new(RefCell::new(None));
 
@@ -905,22 +959,15 @@ mod tests {
         runtime
             .load(definition("beta", RuntimeEvent::ID, &[RecordBeta::ADDRESS]))
             .expect("load beta Workflow");
-        let mut registrations = alloc::vec::Vec::new();
-        runtime
-            .register(&mut RegisterContext::new(registry_api, &mut registrations))
-            .expect("register Workflow Runtime");
-
-        let mut run = <WorkflowRuntime as Component<FRAME_SIZE>>::run(
-            &mut runtime,
-            RunContext::new(registry.client()),
-        );
+        register_runtime(&runtime, &registry);
+        runtime.start(registry.client());
         let emitter = EventEmitter::<FRAME_SIZE>::new(registry.client());
         let input = 7_u32.to_le_bytes();
         let mut emit = Box::pin(emitter.emit::<RuntimeEvent>(input));
         let mut emit_complete = false;
         let mut polls_after_delivery = 0usize;
         block_on(poll_fn(|context| {
-            assert!(Pin::new(&mut run).poll(context).is_pending());
+            assert!(Pin::new(&mut runtime).poll(context).is_pending());
             if !emit_complete {
                 if let Poll::Ready(result) = Pin::new(&mut emit).poll(context) {
                     result.expect("emit Event");
@@ -941,8 +988,6 @@ mod tests {
             }
             Poll::Pending
         }));
-        drop(run);
-
         assert_eq!(runtime.completed_count(), 2);
         assert_eq!(runtime.failed_count(), 0);
     }
@@ -953,7 +998,6 @@ mod tests {
 
         let lanes = Box::leak(Box::new(RpcLaneStorage::<2, FRAME_SIZE, 2>::new()));
         let registry = RpcRegistry::new(lanes);
-        let registry_api: &dyn RpcRegistryApi<FRAME_SIZE> = &registry;
         registry
             .register::<Reject, _>(
                 |_context, _request: RpcFrame<[u8; 4]>| async move { Ok(Err([9])) },
@@ -964,21 +1008,14 @@ mod tests {
         runtime
             .load(definition("reject", RuntimeEvent::ID, &[Reject::ADDRESS]))
             .expect("load rejecting Workflow");
-        let mut registrations = alloc::vec::Vec::new();
-        runtime
-            .register(&mut RegisterContext::new(registry_api, &mut registrations))
-            .expect("register Workflow Runtime");
-
-        let mut run = <WorkflowRuntime as Component<FRAME_SIZE>>::run(
-            &mut runtime,
-            RunContext::new(registry.client()),
-        );
+        register_runtime(&runtime, &registry);
+        runtime.start(registry.client());
         let emitter = EventEmitter::<FRAME_SIZE>::new(registry.client());
         let mut emit = Box::pin(emitter.emit::<RuntimeEvent>(1_u32.to_le_bytes()));
         let mut emit_complete = false;
         let mut polls_after_emit = 0usize;
         block_on(poll_fn(|context| {
-            assert!(Pin::new(&mut run).poll(context).is_pending());
+            assert!(Pin::new(&mut runtime).poll(context).is_pending());
             if !emit_complete {
                 if let Poll::Ready(result) = Pin::new(&mut emit).poll(context) {
                     result.expect("Emitter only observes ingress acceptance");
@@ -995,8 +1032,6 @@ mod tests {
                 Poll::Pending
             }
         }));
-        drop(run);
-
         assert_eq!(runtime.completed_count(), 0);
         assert_eq!(runtime.failed_count(), 1);
         let failure = runtime.last_failure().expect("recorded Workflow failure");
@@ -1013,29 +1048,19 @@ mod tests {
 
         let lanes = Box::leak(Box::new(RpcLaneStorage::<1, FRAME_SIZE, 1>::new()));
         let registry = RpcRegistry::new(lanes);
-        let registry_api: &dyn RpcRegistryApi<FRAME_SIZE> = &registry;
         let mut runtime = WorkflowRuntime::new();
-        let mut registrations = alloc::vec::Vec::new();
-        runtime
-            .register(&mut RegisterContext::new(registry_api, &mut registrations))
-            .expect("register Workflow Runtime");
-
-        let mut run = <WorkflowRuntime as Component<FRAME_SIZE>>::run(
-            &mut runtime,
-            RunContext::new(registry.client()),
-        );
+        register_runtime(&runtime, &registry);
+        runtime.start(registry.client());
         let emitter = EventEmitter::<FRAME_SIZE>::new(registry.client());
         block_on(async {
             let mut emit = Box::pin(emitter.emit::<RuntimeEvent>(5_u32.to_le_bytes()));
             poll_fn(|context| {
-                assert!(Pin::new(&mut run).poll(context).is_pending());
+                assert!(Pin::new(&mut runtime).poll(context).is_pending());
                 Pin::new(&mut emit).poll(context)
             })
             .await
             .expect("discard unmatched Event");
         });
-        drop(run);
-
         assert_eq!(runtime.completed_count(), 0);
         assert_eq!(runtime.failed_count(), 0);
         assert_eq!(runtime.cancelled_count(), 0);
@@ -1047,7 +1072,6 @@ mod tests {
 
         let lanes = Box::leak(Box::new(RpcLaneStorage::<3, FRAME_SIZE, 3>::new()));
         let registry = RpcRegistry::new(lanes);
-        let registry_api: &dyn RpcRegistryApi<FRAME_SIZE> = &registry;
         let collected = Rc::new(RefCell::new(alloc::vec::Vec::new()));
 
         registry
@@ -1085,21 +1109,14 @@ mod tests {
                 &[Expand::ADDRESS, Collect::ADDRESS],
             ))
             .expect("load streaming Workflow");
-        let mut registrations = alloc::vec::Vec::new();
-        runtime
-            .register(&mut RegisterContext::new(registry_api, &mut registrations))
-            .expect("register Workflow Runtime");
-
-        let mut run = <WorkflowRuntime as Component<FRAME_SIZE>>::run(
-            &mut runtime,
-            RunContext::new(registry.client()),
-        );
+        register_runtime(&runtime, &registry);
+        runtime.start(registry.client());
         let emitter = EventEmitter::<FRAME_SIZE>::new(registry.client());
         let mut emit = Box::pin(emitter.emit::<ByteEvent>([10]));
         let mut emit_complete = false;
         let mut polls_after_delivery = 0usize;
         block_on(poll_fn(|context| {
-            assert!(Pin::new(&mut run).poll(context).is_pending());
+            assert!(Pin::new(&mut runtime).poll(context).is_pending());
             if !emit_complete {
                 if let Poll::Ready(result) = Pin::new(&mut emit).poll(context) {
                     result.expect("emit streaming Workflow input");
@@ -1118,8 +1135,6 @@ mod tests {
             }
             Poll::Pending
         }));
-        drop(run);
-
         assert_eq!(collected.borrow().as_slice(), [10, 11, 12]);
         assert_eq!(runtime.completed_count(), 1);
         assert_eq!(runtime.failed_count(), 0);
@@ -1131,15 +1146,11 @@ mod tests {
 
         let lanes = Box::leak(Box::new(RpcLaneStorage::<1, FRAME_SIZE, 1>::new()));
         let registry = RpcRegistry::new(lanes);
-        let registry_api: &dyn RpcRegistryApi<FRAME_SIZE> = &registry;
         let mut runtime = WorkflowRuntime::new();
         runtime
             .load(definition("waiting", RuntimeEvent::ID, &[Record::ADDRESS]))
             .expect("load Workflow");
-        let mut registrations = alloc::vec::Vec::new();
-        runtime
-            .register(&mut RegisterContext::new(registry_api, &mut registrations))
-            .expect("register Workflow Runtime");
+        register_runtime(&runtime, &registry);
 
         let error = block_on(
             EventEmitter::<FRAME_SIZE>::new(registry.client())

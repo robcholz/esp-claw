@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+mod control;
 mod definition;
 mod event;
 mod ingress;
@@ -21,5 +22,13 @@ pub use event::{
 };
 pub use rule::{Rule, RuleError};
 pub use runtime::{WorkflowExecutionError, WorkflowFailure, WorkflowInfo};
-#[doc(hidden)]
-pub use runtime::{WorkflowRuntime, WorkflowRuntimeView};
+
+/// Runtime integration surface used by Event Router's Component adapter.
+pub mod integration {
+    pub use crate::control::{
+        WorkflowJsonFrame, WorkflowJsonRequest, WorkflowLoad, WorkflowUnload,
+    };
+    pub use crate::ingress::{EmitErrorFrame, InternalEmit, InternalEmitFrame};
+    pub use crate::runtime::{WorkflowRuntime, WorkflowRuntimeControl, WorkflowRuntimeView};
+}
+pub use control::{WorkflowClient, WorkflowControlError, WorkflowControlRejection};

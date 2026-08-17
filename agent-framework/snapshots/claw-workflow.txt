@@ -1,4 +1,78 @@
 pub mod claw_workflow
+pub mod claw_workflow::integration
+#[repr(transparent)] pub struct claw_workflow::integration::EmitErrorFrame
+impl zerocopy::Immutable for claw_workflow::integration::EmitErrorFrame where u8: zerocopy::Immutable
+impl zerocopy::IntoBytes for claw_workflow::integration::EmitErrorFrame where u8: zerocopy::IntoBytes
+impl zerocopy::KnownLayout for claw_workflow::integration::EmitErrorFrame where Self: core::marker::Sized
+pub type claw_workflow::integration::EmitErrorFrame::PointerMetadata = ()
+impl zerocopy::TryFromBytes for claw_workflow::integration::EmitErrorFrame where u8: zerocopy::TryFromBytes
+pub struct claw_workflow::integration::InternalEmit<const M: usize>
+impl<const M: usize> claw_rpc::typed::RpcMethod for claw_workflow::integration::InternalEmit<M>
+pub type claw_workflow::integration::InternalEmit<M>::Error = claw_workflow::integration::EmitErrorFrame
+pub type claw_workflow::integration::InternalEmit<M>::Input = claw_rpc::typed::Streaming
+pub type claw_workflow::integration::InternalEmit<M>::Output = claw_rpc::typed::Unary
+pub type claw_workflow::integration::InternalEmit<M>::Request = claw_workflow::integration::InternalEmitFrame<M>
+pub type claw_workflow::integration::InternalEmit<M>::Response = ()
+pub const claw_workflow::integration::InternalEmit<M>::ADDRESS: &'static str
+#[repr(transparent)] pub struct claw_workflow::integration::InternalEmitFrame<const M: usize>
+impl<const M: usize> claw_workflow::integration::InternalEmitFrame<M>
+pub fn claw_workflow::integration::InternalEmitFrame<M>::payload(&self) -> core::result::Result<&[u8], claw_workflow::EmitRejection>
+impl<const M: usize> zerocopy::Immutable for claw_workflow::integration::InternalEmitFrame<M> where [u8; M]: zerocopy::Immutable
+impl<const M: usize> zerocopy::IntoBytes for claw_workflow::integration::InternalEmitFrame<M> where [u8; M]: zerocopy::IntoBytes
+impl<const M: usize> zerocopy::KnownLayout for claw_workflow::integration::InternalEmitFrame<M> where Self: core::marker::Sized
+pub type claw_workflow::integration::InternalEmitFrame<M>::PointerMetadata = ()
+impl<const M: usize> zerocopy::TryFromBytes for claw_workflow::integration::InternalEmitFrame<M> where [u8; M]: zerocopy::TryFromBytes
+#[repr(transparent)] pub struct claw_workflow::integration::WorkflowJsonFrame<const M: usize>
+impl<const M: usize> zerocopy::Immutable for claw_workflow::integration::WorkflowJsonFrame<M> where [u8; M]: zerocopy::Immutable
+impl<const M: usize> zerocopy::IntoBytes for claw_workflow::integration::WorkflowJsonFrame<M> where [u8; M]: zerocopy::IntoBytes
+impl<const M: usize> zerocopy::KnownLayout for claw_workflow::integration::WorkflowJsonFrame<M> where Self: core::marker::Sized
+pub type claw_workflow::integration::WorkflowJsonFrame<M>::PointerMetadata = ()
+impl<const M: usize> zerocopy::TryFromBytes for claw_workflow::integration::WorkflowJsonFrame<M> where [u8; M]: zerocopy::TryFromBytes
+pub struct claw_workflow::integration::WorkflowJsonRequest
+impl claw_workflow::integration::WorkflowJsonRequest
+pub async fn claw_workflow::integration::WorkflowJsonRequest::accept<const M: usize>(frames: claw_rpc::typed::RpcStream<claw_rpc::frame::RpcFrame<claw_workflow::integration::WorkflowJsonFrame<M>>>) -> claw_rpc::registry::RpcResult<core::result::Result<Self, claw_workflow::WorkflowControlRejection>>
+pub fn claw_workflow::integration::WorkflowJsonRequest::bytes(&self) -> &[u8]
+pub fn claw_workflow::integration::WorkflowJsonRequest::definition(&self) -> core::result::Result<claw_workflow::WorkflowDefinition, claw_workflow::WorkflowControlRejection>
+pub fn claw_workflow::integration::WorkflowJsonRequest::from_bytes(bytes: alloc::vec::Vec<u8>) -> core::result::Result<Self, claw_workflow::WorkflowControlRejection>
+pub fn claw_workflow::integration::WorkflowJsonRequest::workflow_id(&self) -> core::result::Result<claw_workflow::WorkflowId, claw_workflow::WorkflowControlRejection>
+pub struct claw_workflow::integration::WorkflowLoad<const M: usize>
+impl<const M: usize> claw_rpc::typed::RpcMethod for claw_workflow::integration::WorkflowLoad<M>
+pub type claw_workflow::integration::WorkflowLoad<M>::Error = claw_workflow::WorkflowControlRejection
+pub type claw_workflow::integration::WorkflowLoad<M>::Input = claw_rpc::typed::Streaming
+pub type claw_workflow::integration::WorkflowLoad<M>::Output = claw_rpc::typed::Unary
+pub type claw_workflow::integration::WorkflowLoad<M>::Request = claw_workflow::integration::WorkflowJsonFrame<M>
+pub type claw_workflow::integration::WorkflowLoad<M>::Response = ()
+pub const claw_workflow::integration::WorkflowLoad<M>::ADDRESS: &'static str
+pub struct claw_workflow::integration::WorkflowRuntime
+impl claw_workflow::integration::WorkflowRuntime
+pub fn claw_workflow::integration::WorkflowRuntime::control(&self) -> claw_workflow::integration::WorkflowRuntimeControl
+pub fn claw_workflow::integration::WorkflowRuntime::ingress_handler<const M: usize>(&self) -> impl claw_rpc::typed::RpcHandler<claw_workflow::integration::InternalEmit<M>> + 'static
+pub fn claw_workflow::integration::WorkflowRuntime::new() -> Self
+pub fn claw_workflow::integration::WorkflowRuntime::start(&mut self, client: claw_rpc::registry::RpcClient)
+pub fn claw_workflow::integration::WorkflowRuntime::stop(&mut self)
+pub fn claw_workflow::integration::WorkflowRuntime::view(&self) -> claw_workflow::integration::WorkflowRuntimeView
+impl core::default::Default for claw_workflow::integration::WorkflowRuntime
+pub fn claw_workflow::integration::WorkflowRuntime::default() -> Self
+impl core::future::future::Future for claw_workflow::integration::WorkflowRuntime
+pub type claw_workflow::integration::WorkflowRuntime::Output = ()
+pub fn claw_workflow::integration::WorkflowRuntime::poll(self: core::pin::Pin<&mut Self>, context: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>
+pub struct claw_workflow::integration::WorkflowRuntimeControl
+impl claw_workflow::integration::WorkflowRuntimeControl
+pub fn claw_workflow::integration::WorkflowRuntimeControl::contains(&self, workflow_id: &claw_workflow::WorkflowId) -> bool
+pub fn claw_workflow::integration::WorkflowRuntimeControl::load(&self, definition: claw_workflow::WorkflowDefinition) -> core::result::Result<(), claw_workflow::WorkflowLoadError>
+pub fn claw_workflow::integration::WorkflowRuntimeControl::unload(&self, workflow_id: &claw_workflow::WorkflowId) -> core::result::Result<claw_workflow::WorkflowDefinition, claw_workflow::WorkflowUnloadError>
+pub struct claw_workflow::integration::WorkflowRuntimeView
+impl claw_workflow::integration::WorkflowRuntimeView
+pub fn claw_workflow::integration::WorkflowRuntimeView::definitions(&self) -> alloc::vec::Vec<claw_workflow::WorkflowDefinition>
+pub fn claw_workflow::integration::WorkflowRuntimeView::info(&self) -> claw_workflow::WorkflowInfo
+pub struct claw_workflow::integration::WorkflowUnload<const M: usize>
+impl<const M: usize> claw_rpc::typed::RpcMethod for claw_workflow::integration::WorkflowUnload<M>
+pub type claw_workflow::integration::WorkflowUnload<M>::Error = claw_workflow::WorkflowControlRejection
+pub type claw_workflow::integration::WorkflowUnload<M>::Input = claw_rpc::typed::Streaming
+pub type claw_workflow::integration::WorkflowUnload<M>::Output = claw_rpc::typed::Unary
+pub type claw_workflow::integration::WorkflowUnload<M>::Request = claw_workflow::integration::WorkflowJsonFrame<M>
+pub type claw_workflow::integration::WorkflowUnload<M>::Response = ()
+pub const claw_workflow::integration::WorkflowUnload<M>::ADDRESS: &'static str
 #[non_exhaustive] pub enum claw_workflow::EmitError
 pub claw_workflow::EmitError::Encoding(claw_workflow::EmitRejection)
 pub claw_workflow::EmitError::InvalidEventId(claw_workflow::EventIdError)
@@ -25,6 +99,24 @@ pub claw_workflow::RuleError::Empty
 pub claw_workflow::RuleError::InvalidCharacter
 pub claw_workflow::RuleError::InvalidCharacter::character: char
 pub claw_workflow::RuleError::InvalidCharacter::index: usize
+#[non_exhaustive] pub enum claw_workflow::WorkflowControlError
+pub claw_workflow::WorkflowControlError::Rejected(claw_workflow::WorkflowControlRejection)
+pub claw_workflow::WorkflowControlError::Rpc(claw_rpc::registry::RpcError)
+#[repr(u8)] pub enum claw_workflow::WorkflowControlRejection
+pub claw_workflow::WorkflowControlRejection::DuplicateId
+pub claw_workflow::WorkflowControlRejection::EmptySteps
+pub claw_workflow::WorkflowControlRejection::InvalidFrame
+pub claw_workflow::WorkflowControlRejection::InvalidJson
+pub claw_workflow::WorkflowControlRejection::InvalidRpcAddress
+pub claw_workflow::WorkflowControlRejection::InvalidRule
+pub claw_workflow::WorkflowControlRejection::InvalidWorkflowId
+pub claw_workflow::WorkflowControlRejection::NotFound
+pub claw_workflow::WorkflowControlRejection::Persistence
+impl zerocopy::Immutable for claw_workflow::WorkflowControlRejection
+impl zerocopy::IntoBytes for claw_workflow::WorkflowControlRejection where (): zerocopy::util::macro_util::PaddingFree<Self, { _ }>
+impl zerocopy::KnownLayout for claw_workflow::WorkflowControlRejection where Self: core::marker::Sized
+pub type claw_workflow::WorkflowControlRejection::PointerMetadata = ()
+impl zerocopy::TryFromBytes for claw_workflow::WorkflowControlRejection
 #[non_exhaustive] pub enum claw_workflow::WorkflowDefinitionError
 pub claw_workflow::WorkflowDefinitionError::EmptySteps
 #[non_exhaustive] pub enum claw_workflow::WorkflowExecutionError
@@ -79,6 +171,11 @@ pub type claw_workflow::Rule::Error = claw_workflow::RuleError
 pub fn claw_workflow::Rule::try_from(value: alloc::string::String) -> core::result::Result<Self, Self::Error>
 impl core::fmt::Display for claw_workflow::Rule
 pub fn claw_workflow::Rule::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_workflow::WorkflowClient<const M: usize>
+impl<const M: usize> claw_workflow::WorkflowClient<M>
+pub async fn claw_workflow::WorkflowClient<M>::load(&self, json: &str) -> core::result::Result<(), claw_workflow::WorkflowControlError>
+pub const fn claw_workflow::WorkflowClient<M>::new(rpc: claw_rpc::registry::RpcClient) -> Self
+pub async fn claw_workflow::WorkflowClient<M>::unload(&self, workflow_id: &claw_workflow::WorkflowId) -> core::result::Result<(), claw_workflow::WorkflowControlError>
 pub struct claw_workflow::WorkflowDefinition
 impl claw_workflow::WorkflowDefinition
 pub const fn claw_workflow::WorkflowDefinition::event(&self) -> &claw_workflow::Rule

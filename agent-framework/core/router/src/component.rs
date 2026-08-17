@@ -42,8 +42,7 @@ pub struct RegisterContext<'a, const M: usize> {
 }
 
 impl<'a, const M: usize> RegisterContext<'a, M> {
-    #[doc(hidden)]
-    pub fn new(
+    pub(crate) fn new(
         registry: &'a dyn RpcRegistryApi<M>,
         registrations: &'a mut Vec<RpcRegistration>,
     ) -> Self {
@@ -114,8 +113,7 @@ pub struct RunContext<const M: usize> {
 }
 
 impl<const M: usize> RunContext<M> {
-    #[doc(hidden)]
-    pub const fn new(rpc: RpcClient) -> Self {
+    pub(crate) const fn new(rpc: RpcClient) -> Self {
         Self { rpc }
     }
 
@@ -132,8 +130,7 @@ pub struct UnregisterContext<'a> {
 }
 
 impl UnregisterContext<'_> {
-    #[doc(hidden)]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             marker: PhantomData,
         }

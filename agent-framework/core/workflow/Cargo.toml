@@ -9,9 +9,10 @@ description = "Event ingress and Workflow runtime for ESP-Claw"
 crate-type = ["rlib"]
 
 [dependencies]
-claw-router = { path = "../router" }
 claw-rpc = { path = "../rpc" }
 futures-core = { version = "0.3", default-features = false }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 thiserror = "2"
 zerocopy = { version = "0.8", features = ["derive"] }
 

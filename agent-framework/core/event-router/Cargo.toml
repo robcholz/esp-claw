@@ -9,11 +9,15 @@ description = "Component and Workflow composition for ESP-Claw Event Router"
 crate-type = ["rlib"]
 
 [dependencies]
+claw-interface = { path = "../../crates/claw-interface" }
 claw-router = { path = "../router" }
 claw-rpc = { path = "../rpc" }
 claw-workflow = { path = "../workflow" }
+thiserror = "2"
 
 [dev-dependencies]
+futures-lite = "2"
+futures-util = { version = "0.3", default-features = false, features = ["async-await"] }
 static_cell = "2.1.1"
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
 

@@ -400,10 +400,14 @@ dependencies = [
 name = "claw-event-router"
 version = "0.1.0"
 dependencies = [
+ "claw-interface",
  "claw-router",
  "claw-rpc",
  "claw-workflow",
+ "futures-lite 2.6.1",
+ "futures-util",
  "static_cell",
+ "thiserror",
  "tokio",
 ]
 
@@ -576,11 +580,12 @@ dependencies = [
 name = "claw-workflow"
 version = "0.1.0"
 dependencies = [
- "claw-router",
  "claw-rpc",
  "futures-core",
  "futures-lite 2.6.1",
  "futures-util",
+ "serde",
+ "serde_json",
  "thiserror",
  "zerocopy",
 ]

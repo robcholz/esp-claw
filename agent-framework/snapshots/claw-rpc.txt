@@ -71,6 +71,7 @@ pub fn claw_rpc::RpcContext::parent_call_id(&self) -> core::option::Option<claw_
 pub fn claw_rpc::RpcContext::root_call_id(&self) -> claw_rpc::RpcCallId
 impl claw_rpc::RpcContext
 pub fn claw_rpc::RpcContext::client(&self) -> &claw_rpc::RpcClient
+pub struct claw_rpc::RpcEndpoint<const M: usize>
 pub struct claw_rpc::RpcEndpointId
 impl claw_rpc::RpcEndpointId
 pub fn claw_rpc::RpcEndpointId::value(&self) -> u64
@@ -137,6 +138,11 @@ pub fn claw_rpc::RpcRegistry<N, M, Q>::new(lanes: &'static claw_rpc::RpcLaneStor
 pub fn claw_rpc::RpcRegistry<N, M, Q>::register<Method, H>(&self, handler: H) -> claw_rpc::RpcResult<claw_rpc::RpcRegistration> where Method: claw_rpc::RpcMethod, H: claw_rpc::RpcHandler<Method> + 'static
 pub fn claw_rpc::RpcRegistry<N, M, Q>::rpcs(&self, group: &claw_rpc::RpcGroup) -> alloc::vec::Vec<claw_rpc::RpcAddress>
 pub fn claw_rpc::RpcRegistry<N, M, Q>::unregister(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
+impl<const N: usize, const M: usize, const Q: usize> claw_rpc::RpcRegistryApi<M> for claw_rpc::RpcRegistry<N, M, Q>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::client(&self) -> claw_rpc::RpcClient
+pub fn claw_rpc::RpcRegistry<N, M, Q>::register_endpoint(&self, endpoint: claw_rpc::RpcEndpoint<M>) -> claw_rpc::RpcResult<claw_rpc::RpcRegistration>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::revoke(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::unregister(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
 pub struct claw_rpc::RpcStream<T>
 impl<T> claw_rpc::RpcStream<T>
 pub fn claw_rpc::RpcStream<T>::new<S>(stream: S) -> Self where S: futures_core::stream::Stream<Item = claw_rpc::RpcResult<T>> + 'static
@@ -195,6 +201,16 @@ pub type claw_rpc::Streaming::HandlerOutput = claw_rpc::RpcStream<core::result::
 impl<T, E> claw_rpc::RpcOutputMode<T, E> for claw_rpc::Unary where T: claw_rpc::RpcMessage, E: claw_rpc::RpcMessage
 pub type claw_rpc::Unary::ClientCall = claw_rpc::RpcUnaryCall<T, E>
 pub type claw_rpc::Unary::HandlerOutput = core::result::Result<T, E>
+pub trait claw_rpc::RpcRegistryApi<const M: usize>
+pub fn claw_rpc::RpcRegistryApi::client(&self) -> claw_rpc::RpcClient
+pub fn claw_rpc::RpcRegistryApi::register_endpoint(&self, endpoint: claw_rpc::RpcEndpoint<M>) -> claw_rpc::RpcResult<claw_rpc::RpcRegistration>
+pub fn claw_rpc::RpcRegistryApi::revoke(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
+pub fn claw_rpc::RpcRegistryApi::unregister(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
+impl<const N: usize, const M: usize, const Q: usize> claw_rpc::RpcRegistryApi<M> for claw_rpc::RpcRegistry<N, M, Q>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::client(&self) -> claw_rpc::RpcClient
+pub fn claw_rpc::RpcRegistry<N, M, Q>::register_endpoint(&self, endpoint: claw_rpc::RpcEndpoint<M>) -> claw_rpc::RpcResult<claw_rpc::RpcRegistration>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::revoke(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::unregister(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
 pub type claw_rpc::RpcHandlerFuture<'a, T> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = claw_rpc::RpcResult<T>> + 'a)>>
 pub type claw_rpc::RpcHandlerInput<M> = <<M as claw_rpc::RpcMethod>::Input as claw_rpc::RpcInputMode<<M as claw_rpc::RpcMethod>::Request>>::HandlerInput
 pub type claw_rpc::RpcHandlerOutput<M> = <<M as claw_rpc::RpcMethod>::Output as claw_rpc::RpcOutputMode<<M as claw_rpc::RpcMethod>::Response, <M as claw_rpc::RpcMethod>::Error>>::HandlerOutput

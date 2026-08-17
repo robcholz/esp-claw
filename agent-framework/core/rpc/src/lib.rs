@@ -33,7 +33,6 @@ pub use payload::{
 };
 pub(crate) use registry::RpcDirection;
 pub use registry::{RpcClient, RpcError, RpcRegistration, RpcRegistry, RpcResult};
-#[doc(hidden)]
 pub use registry::{RpcEndpoint, RpcRegistryApi};
 pub use typed::{
     RpcHandler, RpcHandlerFuture, RpcHandlerInput, RpcHandlerOutput, RpcInputMode, RpcMessage,

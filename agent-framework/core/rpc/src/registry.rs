@@ -47,7 +47,6 @@ pub(crate) trait ErasedRpcHandler {
 ///
 /// Components create endpoints through their registration context; callers do
 /// not need access to the erased handler or wire descriptor stored inside.
-#[doc(hidden)]
 pub struct RpcEndpoint<const M: usize> {
     address: RpcAddress,
     handler: Rc<dyn ErasedRpcHandler>,
@@ -99,7 +98,6 @@ pub struct RpcRegistry<const N: usize, const M: usize, const Q: usize> {
 /// `M` remains part of the interface so typed endpoint frames are checked at
 /// compile time. The concrete registry's lane count `N` and waiter capacity
 /// `Q` do not propagate into components.
-#[doc(hidden)]
 pub trait RpcRegistryApi<const M: usize> {
     /// Creates an external client for this registry.
     fn client(&self) -> RpcClient;

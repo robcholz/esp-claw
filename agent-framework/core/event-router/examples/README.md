@@ -1,21 +1,24 @@
 # Event Router examples
 
-`event_ingress` exposes the currently reviewable composition boundary:
+Each example covers one public Event Router usage and verifies its observable
+result with assertions.
 
-1. `EventRouter::new` installs its internal Workflow Runtime.
-2. A loaded Gateway Component emits a typed Event through `RunContext::rpc`.
-3. The Event is accepted with an empty Workflow catalog, so no execution is created.
-4. Immutable Workflow state is inspected before and after ingress.
-5. The Gateway is unloaded and synchronous teardown is verified.
+| Usage | Example | What it demonstrates |
+| --- | --- | --- |
+| Components | `components` | `EventRouter::new`, Component RPC registration, `RunContext::rpc`, explicit polling, `load`, `unload`, and teardown |
+| Events | `events` | Streaming `workflow.load`, durable JSON, `EventEmitter`, matching execution, and immutable Workflow snapshots |
 
-Workflow load/unload is intentionally absent until the control RPC is implemented;
-the example does not reach into hidden runtime APIs to fake that layer.
+Run them from the `agent-framework` workspace root:
 
 ```console
-cargo run -p claw-event-router --example event_ingress
+cargo run -p claw-event-router --example components
+cargo run -p claw-event-router --example events
 ```
 
-Lower-level examples live with the crate that owns their API:
+The examples depend only on `claw-event-router` and do not access its internal
+`WorkflowRuntime` composition.
+
+Lower-level APIs have their own examples:
 
 - `core/rpc/examples/`
 - `core/router/examples/`
