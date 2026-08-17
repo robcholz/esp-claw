@@ -820,7 +820,8 @@ InternalEmitFrame stream
 └── opaque payload bytes
 ```
 
-一个 `internal.emit` RPC call 只承载一个 Event。`InternalEmitFrame` 使用固定布局的 tagged
+一个 `internal.emit` RPC call 只承载一个 Event。当前 `InternalEmitFrame` 固定为 256 bytes，
+Event ID 上限为 96 bytes，每个 Payload frame 最多携带 244 bytes。它使用固定布局的 tagged
 frame：第一帧必须是 Header，后续帧必须是 Payload，request EOF 同时表示 Event input
 结束，不再额外发送 End frame。
 
@@ -848,25 +849,24 @@ EventEmitter 将连续的 `E::Message` wire bytes 分片到 Payload frame。单�
 边界，不解释 message 内容。Unary 必须最终得到恰好一个完整 message；Streaming 可以得到
 零个或多个完整 message。Header 缺失或重复、未知 protocol version、非法 Event ID、零长度
 message、非法 frame length、Unary 数量错误以及 EOF 时存在不完整 message，都通过
-`InternalEmit::Error` 返回。
+`InternalEmit::Error = EmitErrorFrame` 返回。
 
-`InternalEmit` 的 response side 固定使用 `()`：
+`InternalEmit` 使用 unary `()` 作为 ownership accepted 的完成信号：
 
 ```rust
 impl RpcMethod for InternalEmit {
     type Request = InternalEmitFrame;
     type Response = ();
-    type Error = EmitError;
+    type Error = EmitErrorFrame;
 
     type Input = Streaming;
-    type Output = ();
+    type Output = Unary;
 }
 ```
 
-`()` 在这里是第三种 `RpcOutputMode`，表示 RPC 成功时不产生 response frame，直接以正常
-response EOF 结束。它不是 `Unary<()>`：后者仍表示一个 unary success frame，而 `()` output
-mode 表示零个 success frame。Method 失败仍然通过现有的 `InternalEmit::Error` typed error
-通道返回；无成功输出不表示调用没有背压或接收阶段错误。
+这里没有增加新的 RPC output mode。`Response = ()` 表示没有业务返回值，`Output = Unary`
+表示接收方仍明确完成一次调用；成功 response 是现有 RPC 已支持的零字节 typed frame。
+Method 失败继续通过 `EmitErrorFrame` typed error 通道返回。
 
 `EventEmitter::emit()` 因此仍然是 async API：
 
@@ -874,23 +874,27 @@ mode 表示零个 success frame。Method 失败仍然通过现有的 `InternalEm
 emitter.emit::<SomeEvent>(input).await?;
 ```
 
-这次 `await` 只等待 Event payload 完整移交给 WorkflowRuntime：Unary Event 的单个 message
-已经被接管，或者 Streaming Event 已到 EOF 且全部 frame 已被接管。它不等待 Event ID 匹配、
-Workflow execution、Adapter RPC 或任何后续 RPC step 完成。
+这次 `await` 会等待 Header 被接收、Event ID 完成匹配，并等待 Event payload 完整移交给匹配
+Workflow 的 ingress：Unary Event 的单个 message 已经写入共享 request lane，或者 Streaming
+Event 已到 EOF 且所有完整 message 都已移交。它不等待 Workflow execution、Adapter RPC 的
+业务处理或任何后续 RPC step 完成。
 
 因此 `emit` 是 fire-and-forget：ownership 移交前的编码、传输、背压或接收失败可以返回给
 caller；ownership 移交后发生的 Workflow 失败不能再返回给 emitter，必须由 WorkflowRuntime
 自行记录、重试或上报。
 
-Streaming Event 不完整缓存。`internal.emit` handler 解析 Header、按 Event ID 找出匹配的
-Workflow，并把各 Workflow 第一个 step 的 address 交给 `multicast_payload()`。payload 的每个
-frame 只写一次共享 request lane，所有匹配目标直接借用同一块 frame bytes；最慢的 request
-reader 决定这块 frame 何时可复用，所以背压会沿 multicast writer、`internal.emit` handler、
-`internal.emit` request lane 原样传回 EventEmitter。每个 Workflow 的 response branch 独立，
-继续驱动各自后续 step。这里不再额外建立 Event-owned bounded pipe。
+Streaming Event 不完整缓存。`internal.emit` handler 通过 `InternalEmitRequest::accept()` 解析
+Header、按 Event ID 找出匹配的 Workflow，并把各 Workflow 第一个 step 的 address 交给
+`multicast_payload()`。`InternalEmitRequest::forward_to()` 只根据 message size 恢复边界：一个
+inner message 即使跨多个 244-byte outer chunk，也会被直接写入一次共享 request frame，不先
+收集进临时 `Vec`。所有匹配目标借用同一块完整 message bytes；最慢的 request reader 决定这块
+frame 何时可复用，所以背压会沿 multicast writer、`internal.emit` handler、`internal.emit`
+request lane 原样传回 EventEmitter。每个 Workflow 的 response branch 独立，并由
+WorkflowRuntime 保留以继续驱动各自后续 step。这里不再额外建立 Event-owned bounded pipe。
 
 这个过程完全由现有 RPC call state machine 和 EventRouter 的 cooperative poll 推进，不创建
-task，也不依赖 implicit executor。没有匹配 Workflow 时，WorkflowRuntime 接管并丢弃 payload；
+task，也不依赖 implicit executor。没有匹配 Workflow 时，WorkflowRuntime 调用
+`InternalEmitRequest::discard()` 校验并消费 payload；
 只有一个匹配时走同一套 target-count = 1 的 call-set 路径。
 
 Streaming Event 的 ownership 按 frame 移交，因此它不是原子的。若 caller 取消、transport

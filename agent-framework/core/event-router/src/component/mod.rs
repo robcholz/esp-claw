@@ -7,6 +7,7 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
 
+use crate::event::EventEmitter;
 use crate::rpc::{RpcClient, RpcError, RpcHandler, RpcMethod, RpcRegistration, RpcRegistryApi};
 
 /// Result returned by Component lifecycle operations.
@@ -121,6 +122,12 @@ impl RunContext {
     #[must_use]
     pub fn rpc(&self) -> &RpcClient {
         &self.rpc
+    }
+
+    /// Returns a typed Event emitter backed by this Component's RPC client.
+    #[must_use]
+    pub fn emitter(&self) -> EventEmitter {
+        EventEmitter::new(self.rpc.clone())
     }
 }
 

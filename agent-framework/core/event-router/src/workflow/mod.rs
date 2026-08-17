@@ -3,74 +3,7 @@
 use alloc::string::String;
 use core::fmt;
 
-/// A validated identifier for one Event type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct EventId(String);
-
-impl EventId {
-    /// Returns this Event ID as a string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<&str> for EventId {
-    type Error = EventIdError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::try_from(String::from(value))
-    }
-}
-
-impl TryFrom<String> for EventId {
-    type Error = EventIdError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_pattern(&value, false).map_err(EventIdError::from_validation)?;
-        Ok(Self(value))
-    }
-}
-
-impl AsRef<str> for EventId {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for EventId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// Failure returned while parsing an [`EventId`].
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum EventIdError {
-    /// Event IDs cannot be empty.
-    #[error("Event ID cannot be empty")]
-    Empty,
-    /// Event IDs contain only ASCII letters, digits, `_`, `-`, and `.`.
-    #[error("invalid Event ID character {character:?} at byte {index}")]
-    InvalidCharacter {
-        /// Byte offset of the invalid character.
-        index: usize,
-        /// Invalid character found in the input.
-        character: char,
-    },
-}
-
-impl EventIdError {
-    fn from_validation(error: ValidationError) -> Self {
-        match error {
-            ValidationError::Empty => Self::Empty,
-            ValidationError::InvalidCharacter { index, character } => {
-                Self::InvalidCharacter { index, character }
-            }
-        }
-    }
-}
+pub use crate::event::{EventId, EventIdError};
 
 /// A validated Event ID glob used by the Workflow Runtime.
 ///
@@ -89,7 +22,7 @@ impl Rule {
     /// Returns whether this rule matches `event_id`.
     #[must_use]
     pub fn matches(&self, event_id: &EventId) -> bool {
-        glob_matches(self.0.as_bytes(), event_id.0.as_bytes())
+        glob_matches(self.0.as_bytes(), event_id.as_str().as_bytes())
     }
 }
 
@@ -105,7 +38,7 @@ impl TryFrom<String> for Rule {
     type Error = RuleError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        validate_pattern(&value, true).map_err(RuleError::from_validation)?;
+        validate_pattern(&value).map_err(RuleError::from_validation)?;
         Ok(Self(value))
     }
 }
@@ -155,7 +88,7 @@ enum ValidationError {
     InvalidCharacter { index: usize, character: char },
 }
 
-fn validate_pattern(value: &str, allow_wildcard: bool) -> Result<(), ValidationError> {
+fn validate_pattern(value: &str) -> Result<(), ValidationError> {
     if value.is_empty() {
         return Err(ValidationError::Empty);
     }
@@ -163,7 +96,7 @@ fn validate_pattern(value: &str, allow_wildcard: bool) -> Result<(), ValidationE
     for (index, character) in value.char_indices() {
         let valid = character.is_ascii_alphanumeric()
             || matches!(character, '_' | '-' | '.')
-            || (allow_wildcard && character == '*');
+            || character == '*';
         if !valid {
             return Err(ValidationError::InvalidCharacter { index, character });
         }

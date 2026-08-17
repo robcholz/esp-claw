@@ -22,6 +22,12 @@ to-handler calls and lifecycle details rather than ordinary client usage.
 | --- | --- |
 | `runtime_component` | Explicitly polling `EventRouter` alongside application control and calling synchronous `load`/`unload` between polls |
 
+## Events
+
+| Example | Purpose |
+| --- | --- |
+| `event_emit` | Typed `EventEmitter` input, the unique `internal.emit` ingress, Event ID-only matching, and opaque request-side multicast into matched Workflow ingress RPCs |
+
 ## Run
 
 Run examples from the `agent-framework` workspace root:
@@ -32,6 +38,7 @@ cargo run -p claw-event-router --example rpc_payload
 cargo run -p claw-event-router --example rpc_multicast
 cargo run -p claw-event-router --example rpc_nested
 cargo run -p claw-event-router --example runtime_component
+cargo run -p claw-event-router --example event_emit
 ```
 
 Compile every example without running it:
