@@ -5,10 +5,12 @@
 //! transport/runtime failures, while each [`RpcMethod`] exposes its own typed
 //! `Result<Response, Error>` outcome.
 //!
-//! Both entry points share one wire-call state machine. [`RpcClient::call_payload`]
-//! returns its asynchronous [`RpcPayloadWriter`] / [`RpcPayloadReader`] handles
-//! directly; [`RpcClient::call`] adds fixed-layout encoding and zero-copy typed
-//! decoding over those same handles.
+//! Single-target and request-side multicast entry points share one wire-call
+//! state machine. [`RpcClient::call_payload`] returns its asynchronous
+//! [`RpcPayloadWriter`] / [`RpcPayloadReader`] handles directly;
+//! [`RpcClient::call`] adds fixed-layout encoding and zero-copy typed decoding.
+//! [`RpcClient::multicast_payload`] and [`RpcClient::multicast`] reuse the same
+//! writer while returning one independent [`RpcMulticastBranch`] per target.
 
 mod address;
 mod context;
@@ -22,7 +24,9 @@ pub use address::{RpcAddress, RpcAddressError, RpcGroup, RpcGroupError};
 pub use context::{RpcCallId, RpcContext, RpcEndpointId};
 pub use frame::RpcFrame;
 pub use lane::RpcLaneStorage;
-pub use payload::{RpcPayloadFrame, RpcPayloadReader, RpcPayloadWriteFrame, RpcPayloadWriter};
+pub use payload::{
+    RpcMulticastBranch, RpcPayloadFrame, RpcPayloadReader, RpcPayloadWriteFrame, RpcPayloadWriter,
+};
 pub(crate) use registry::RpcDirection;
 pub(crate) use registry::RpcRegistryApi;
 pub use registry::{RpcClient, RpcError, RpcRegistration, RpcRegistry, RpcResult};

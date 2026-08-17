@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
+use core::any::type_name;
 use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::marker::PhantomData;
@@ -12,10 +13,11 @@ use getset::CopyGetters;
 
 use super::address::{RpcAddress, RpcAddressError, RpcGroup};
 use super::context::{RpcCallId, RpcContext, RpcEndpointId};
-use super::lane::{LaneAcquire, LaneIo, LanePool, LaneReader, LaneWriter, RpcLaneStorage};
-use super::payload::{RpcPayloadReader, RpcPayloadWriter};
+use super::lane::{LaneAcquireSet, LaneIo, LanePool, LaneReader, LaneWriter, RpcLaneStorage};
+use super::payload::{RpcMulticastBranch, RpcPayloadReader, RpcPayloadWriter};
 use super::typed::{
-    HandlerAdapter, RpcHandler, RpcInputMode, RpcMethod, RpcMethodDescriptor, RpcOutputMode,
+    HandlerAdapter, RpcHandler, RpcInputMode, RpcMessage, RpcMethod, RpcMethodDescriptor,
+    RpcOutputMode,
 };
 
 /// Request or response side of one full-duplex RPC lane.
@@ -386,7 +388,7 @@ impl RegistryCore {
         caller: &RpcClient,
         address: &RpcAddress,
         expected: &RpcMethodDescriptor,
-    ) -> RpcResult<PreparedCall> {
+    ) -> RpcResult<PreparedCalls> {
         let endpoint = self
             .endpoints
             .borrow()
@@ -407,7 +409,7 @@ impl RegistryCore {
         self: &Rc<Self>,
         caller: &RpcClient,
         address: &RpcAddress,
-    ) -> RpcResult<PreparedCall> {
+    ) -> RpcResult<PreparedCalls> {
         let endpoint = self
             .endpoints
             .borrow()
@@ -422,7 +424,7 @@ impl RegistryCore {
         caller: &RpcClient,
         address: &RpcAddress,
         endpoint: EndpointEntry,
-    ) -> RpcResult<PreparedCall> {
+    ) -> RpcResult<PreparedCalls> {
         if caller.caller_endpoint_id == Some(endpoint.endpoint_id) {
             return Err(RpcError::DirectSelfCall(address.clone()));
         }
@@ -443,12 +445,105 @@ impl RegistryCore {
             endpoint.endpoint_id,
             nested_client,
         );
-        Ok(PreparedCall {
+        Ok(PreparedCalls {
             request_frame_size: endpoint.descriptor.request_frame_size(),
-            endpoint,
-            context,
-            lane: LaneAcquire::new(self.lanes, caller.caller_endpoint_id.is_some()),
+            targets: alloc::vec![PreparedTarget { endpoint, context }],
+            lanes: LaneAcquireSet::new(self.lanes, caller.caller_endpoint_id.is_some(), 1),
         })
+    }
+
+    fn prepare_multicast_payload(
+        self: &Rc<Self>,
+        caller: &RpcClient,
+        addresses: &[RpcAddress],
+    ) -> RpcResult<PreparedCalls> {
+        let Some(first_address) = addresses.first() else {
+            return Err(RpcError::EmptyMulticast);
+        };
+        let endpoints = self.endpoints.borrow();
+        let first = endpoints
+            .get(first_address)
+            .cloned()
+            .ok_or_else(|| RpcError::NotFound(first_address.clone()))?;
+        let input_descriptor = first.descriptor.clone();
+        let mut resolved = Vec::with_capacity(addresses.len());
+        for address in addresses {
+            let endpoint = endpoints
+                .get(address)
+                .cloned()
+                .ok_or_else(|| RpcError::NotFound(address.clone()))?;
+            if !input_descriptor.has_same_input(&endpoint.descriptor) {
+                return Err(RpcError::MulticastInputMismatch {
+                    expected: first_address.clone(),
+                    actual: address.clone(),
+                });
+            }
+            resolved.push((address.clone(), endpoint));
+        }
+        drop(endpoints);
+
+        let mut targets = Vec::with_capacity(resolved.len());
+        let mut multicast_root = caller.root_call_id;
+        for (address, endpoint) in resolved {
+            if caller.caller_endpoint_id == Some(endpoint.endpoint_id) {
+                return Err(RpcError::DirectSelfCall(address));
+            }
+            let call_id = RpcCallId::new(self.take_call_id()?);
+            let root_call_id = multicast_root.unwrap_or(call_id);
+            multicast_root = Some(root_call_id);
+            let nested_client = RpcClient {
+                registry: Rc::downgrade(self),
+                caller_endpoint_id: Some(endpoint.endpoint_id),
+                parent_call_id: Some(call_id),
+                root_call_id: Some(root_call_id),
+            };
+            let context = RpcContext::new(
+                call_id,
+                root_call_id,
+                caller.parent_call_id,
+                caller.caller_endpoint_id,
+                endpoint.endpoint_id,
+                nested_client,
+            );
+            targets.push(PreparedTarget { endpoint, context });
+        }
+        Ok(PreparedCalls {
+            request_frame_size: input_descriptor.request_frame_size(),
+            lanes: LaneAcquireSet::new(
+                self.lanes,
+                caller.caller_endpoint_id.is_some(),
+                targets.len(),
+            ),
+            targets,
+        })
+    }
+
+    fn prepare_typed_multicast<T, Mode>(
+        self: &Rc<Self>,
+        caller: &RpcClient,
+        addresses: &[RpcAddress],
+    ) -> RpcResult<PreparedCalls>
+    where
+        T: RpcMessage,
+        Mode: RpcInputMode<T>,
+    {
+        let endpoints = self.endpoints.borrow();
+        for address in addresses {
+            let endpoint = endpoints
+                .get(address)
+                .ok_or_else(|| RpcError::NotFound(address.clone()))?;
+            if !endpoint.descriptor.accepts_input::<T, Mode>() {
+                return Err(RpcError::MulticastCallerInputMismatch {
+                    address: address.clone(),
+                    expected_request: type_name::<T>(),
+                    expected_mode: type_name::<Mode>(),
+                    registered_request: endpoint.descriptor.request_type_name(),
+                    registered_mode: endpoint.descriptor.input_mode_type_name(),
+                });
+            }
+        }
+        drop(endpoints);
+        self.prepare_multicast_payload(caller, addresses)
     }
 
     fn take_endpoint_id(&self) -> RpcResult<u64> {
@@ -494,25 +589,39 @@ impl EndpointLifecycle {
 }
 
 #[derive(CopyGetters)]
-pub(crate) struct PreparedCall {
+pub(crate) struct PreparedCalls {
     #[getset(get_copy = "pub(crate)")]
     request_frame_size: usize,
-    endpoint: EndpointEntry,
-    context: RpcContext,
-    lane: LaneAcquire,
+    targets: Vec<PreparedTarget>,
+    lanes: LaneAcquireSet,
 }
 
-impl PreparedCall {
+impl PreparedCalls {
     pub(crate) fn poll_acquire(
         &mut self,
         context: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<RpcResult<LaneIo>> {
-        if self.endpoint.lifecycle.revoked.get() {
-            return core::task::Poll::Ready(Err(self.endpoint.lifecycle.error()));
+    ) -> core::task::Poll<RpcResult<Vec<LaneIo>>> {
+        if let Some(target) = self
+            .targets
+            .iter()
+            .find(|target| target.endpoint.lifecycle.revoked.get())
+        {
+            return core::task::Poll::Ready(Err(target.endpoint.lifecycle.error()));
         }
-        Pin::new(&mut self.lane).poll(context)
+        Pin::new(&mut self.lanes).poll(context)
     }
 
+    pub(crate) fn into_targets(self) -> Vec<PreparedTarget> {
+        self.targets
+    }
+}
+
+pub(crate) struct PreparedTarget {
+    endpoint: EndpointEntry,
+    context: RpcContext,
+}
+
+impl PreparedTarget {
     pub(crate) fn start(self, input: LaneReader, output: LaneWriter) -> RpcFuture<'static> {
         let endpoint = self.endpoint;
         let context = self.context;
@@ -593,6 +702,56 @@ impl RpcClient {
         let prepared = registry.prepare_payload_call(self, address)?;
         Ok(super::payload::make_payload_call(prepared))
     }
+
+    /// Starts a wire-level multicast with one shared request direction.
+    ///
+    /// Every target must register the same request message type and request
+    /// cardinality. Each returned branch preserves its target's independent
+    /// response and method-error stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the target list is empty, an address is missing,
+    /// target inputs differ, or call preparation otherwise fails.
+    pub fn multicast_payload(
+        &self,
+        addresses: &[RpcAddress],
+    ) -> RpcResult<(RpcPayloadWriter, Vec<RpcMulticastBranch>)> {
+        let registry = self.registry.upgrade().ok_or(RpcError::RegistryDropped)?;
+        let prepared = registry.prepare_multicast_payload(self, addresses)?;
+        Ok(super::payload::make_payload_calls(
+            prepared,
+            addresses.to_vec(),
+        ))
+    }
+
+    /// Starts a typed-request multicast and returns independent wire response branches.
+    ///
+    /// `T` and `Mode` describe the one request stream shared by every target.
+    /// Responses remain wire-level because multicast targets may declare
+    /// different response, error, and output contracts. Polling any returned
+    /// branch also drives request encoding and every target handler.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a target is absent, its input contract differs
+    /// from `T + Mode`, the target list is empty, or call preparation fails.
+    pub fn multicast<T, Mode>(
+        &self,
+        addresses: &[RpcAddress],
+        input: <Mode as RpcInputMode<T>>::ClientInput,
+    ) -> RpcResult<Vec<RpcMulticastBranch>>
+    where
+        T: RpcMessage,
+        Mode: RpcInputMode<T>,
+    {
+        let registry = self.registry.upgrade().ok_or(RpcError::RegistryDropped)?;
+        let prepared = registry.prepare_typed_multicast::<T, Mode>(self, addresses)?;
+        let (writer, branches) = super::payload::make_payload_calls(prepared, addresses.to_vec());
+        Ok(super::typed::make_typed_multicast::<T, Mode>(
+            input, writer, branches,
+        ))
+    }
 }
 
 /// Identity token for safely unregistering one endpoint instance.
@@ -646,6 +805,41 @@ pub enum RpcError {
         /// Signature registered at the address.
         registered: &'static str,
     },
+    /// A multicast call contained no target addresses.
+    #[error("RPC multicast requires at least one target")]
+    EmptyMulticast,
+    /// Two multicast targets do not accept the same request contract.
+    #[error("RPC multicast input mismatch between {expected} and {actual}")]
+    MulticastInputMismatch {
+        /// Address defining the expected request contract.
+        expected: RpcAddress,
+        /// Address whose request contract differs.
+        actual: RpcAddress,
+    },
+    /// The typed multicast caller selected an input contract a target does not accept.
+    #[error(
+        "RPC multicast caller input mismatch at {address}: expected {expected_request} + {expected_mode}, registered {registered_request} + {registered_mode}"
+    )]
+    MulticastCallerInputMismatch {
+        /// Target whose input differs from the caller's input.
+        address: RpcAddress,
+        /// Request type selected by the caller.
+        expected_request: &'static str,
+        /// Input cardinality selected by the caller.
+        expected_mode: &'static str,
+        /// Request type registered by the target.
+        registered_request: &'static str,
+        /// Input cardinality registered by the target.
+        registered_mode: &'static str,
+    },
+    /// One call requested more lanes than fixed storage can provide.
+    #[error("RPC call requires {requested} lanes but storage contains {limit}")]
+    LaneBatchTooLarge {
+        /// Lanes required atomically by the call.
+        requested: usize,
+        /// Configured active lane count.
+        limit: usize,
+    },
     /// Internal framing state became inconsistent.
     #[error("invalid RPC frame decoder state")]
     InvalidFrameState,
@@ -693,4 +887,311 @@ pub enum RpcError {
     /// A non-empty `write_all` operation could not make forward progress.
     #[error("RPC payload writer accepted zero bytes")]
     PayloadWriteZero,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    #![allow(clippy::indexing_slicing)]
+    #![allow(missing_docs)]
+
+    use alloc::rc::Rc;
+    use core::cell::Cell;
+
+    use futures_lite::future::{block_on, poll_once};
+    use futures_util::stream;
+
+    use super::*;
+    use crate::rpc::{RpcFrame, RpcLaneStorage, RpcMethod, RpcStream, Streaming, Unary};
+
+    struct MulticastUnaryA;
+
+    impl RpcMethod for MulticastUnaryA {
+        const ADDRESS: &'static str = "multicast.unary_a";
+        type Request = [u8; 8];
+        type Response = [u8; 8];
+        type Error = [u8; 2];
+        type Input = Unary;
+        type Output = Unary;
+    }
+
+    struct MulticastUnaryB;
+
+    impl RpcMethod for MulticastUnaryB {
+        const ADDRESS: &'static str = "multicast.unary_b";
+        type Request = [u8; 8];
+        type Response = [u8; 4];
+        type Error = [u8; 3];
+        type Input = Unary;
+        type Output = Unary;
+    }
+
+    struct DifferentInput;
+
+    impl RpcMethod for DifferentInput {
+        const ADDRESS: &'static str = "multicast.different_input";
+        type Request = [u8; 4];
+        type Response = [u8; 4];
+        type Error = [u8; 1];
+        type Input = Unary;
+        type Output = Unary;
+    }
+
+    struct MulticastStreamA;
+
+    impl RpcMethod for MulticastStreamA {
+        const ADDRESS: &'static str = "multicast.stream_a";
+        type Request = [u8; 8];
+        type Response = [u8; 8];
+        type Error = [u8; 1];
+        type Input = Streaming;
+        type Output = Streaming;
+    }
+
+    struct MulticastStreamB;
+
+    impl RpcMethod for MulticastStreamB {
+        const ADDRESS: &'static str = "multicast.stream_b";
+        type Request = [u8; 8];
+        type Response = [u8; 8];
+        type Error = [u8; 2];
+        type Input = Streaming;
+        type Output = Streaming;
+    }
+
+    fn address<M: RpcMethod>() -> RpcAddress {
+        RpcAddress::try_from(M::ADDRESS).expect("valid test RPC address")
+    }
+
+    #[test]
+    fn multicast_request_is_shared_and_responses_remain_independent() {
+        block_on(async {
+            let lanes = Box::leak(Box::new(RpcLaneStorage::<2, 64, 2>::new()));
+            let registry = RpcRegistry::new(lanes);
+            let pointer_a = Rc::new(Cell::new(0_usize));
+            let pointer_b = Rc::new(Cell::new(0_usize));
+
+            let handler_pointer = Rc::clone(&pointer_a);
+            registry
+                .register::<MulticastUnaryA, _>(move |_context, request: RpcFrame<[u8; 8]>| {
+                    let pointer = Rc::clone(&handler_pointer);
+                    async move {
+                        pointer.set(request.view()?.as_ptr() as usize);
+                        Ok(Ok(*b"response"))
+                    }
+                })
+                .expect("register first multicast endpoint");
+
+            let handler_pointer = Rc::clone(&pointer_b);
+            registry
+                .register::<MulticastUnaryB, _>(move |_context, request: RpcFrame<[u8; 8]>| {
+                    let pointer = Rc::clone(&handler_pointer);
+                    async move {
+                        pointer.set(request.view()?.as_ptr() as usize);
+                        Ok(Ok(*b"done"))
+                    }
+                })
+                .expect("register second multicast endpoint");
+
+            let addresses = [address::<MulticastUnaryA>(), address::<MulticastUnaryB>()];
+            let (mut writer, branches) = registry
+                .client()
+                .multicast_payload(&addresses)
+                .expect("prepare multicast call");
+            let mut branches = branches.into_iter();
+            let mut branch_a = branches.next().expect("first multicast branch");
+            let mut branch_b = branches.next().expect("second multicast branch");
+            assert!(branches.next().is_none());
+
+            writer
+                .write_all(b"request-")
+                .await
+                .expect("publish shared request");
+            writer.close().await.expect("close multicast request");
+
+            let response_a = branch_a
+                .reader_mut()
+                .read()
+                .await
+                .expect("read first response")
+                .expect("first response frame")
+                .expect("first method success");
+            assert_eq!(response_a.as_ref(), b"response");
+            drop(response_a);
+
+            let response_b = branch_b
+                .reader_mut()
+                .read()
+                .await
+                .expect("read second response")
+                .expect("second response frame")
+                .expect("second method success");
+            assert_eq!(response_b.as_ref(), b"done");
+            assert_ne!(pointer_a.get(), 0);
+            assert_eq!(pointer_a.get(), pointer_b.get());
+        });
+    }
+
+    #[test]
+    fn typed_multicast_encodes_one_input_and_drives_each_branch() {
+        block_on(async {
+            let lanes = Box::leak(Box::new(RpcLaneStorage::<2, 64, 2>::new()));
+            let registry = RpcRegistry::new(lanes);
+            registry
+                .register::<MulticastUnaryA, _>(|_context, request: RpcFrame<[u8; 8]>| async move {
+                    assert_eq!(request.view()?, b"request-");
+                    Ok(Ok(*b"response"))
+                })
+                .expect("register first typed multicast endpoint");
+            registry
+                .register::<MulticastUnaryB, _>(|_context, request: RpcFrame<[u8; 8]>| async move {
+                    assert_eq!(request.view()?, b"request-");
+                    Ok(Ok(*b"done"))
+                })
+                .expect("register second typed multicast endpoint");
+
+            let addresses = [address::<MulticastUnaryA>(), address::<MulticastUnaryB>()];
+            let branches = registry
+                .client()
+                .multicast::<[u8; 8], Unary>(&addresses, *b"request-")
+                .expect("prepare typed multicast");
+            let mut branches = branches.into_iter();
+            let mut branch_a = branches.next().expect("first typed branch");
+            let mut branch_b = branches.next().expect("second typed branch");
+
+            let response_a = branch_a
+                .reader_mut()
+                .read()
+                .await
+                .expect("read first typed branch")
+                .expect("first typed response")
+                .expect("first typed success");
+            assert_eq!(response_a.as_ref(), b"response");
+            drop(response_a);
+
+            let response_b = branch_b
+                .reader_mut()
+                .read()
+                .await
+                .expect("read second typed branch")
+                .expect("second typed response")
+                .expect("second typed success");
+            assert_eq!(response_b.as_ref(), b"done");
+        });
+    }
+
+    #[test]
+    fn multicast_rejects_mismatched_request_types_before_io() {
+        let lanes = Box::leak(Box::new(RpcLaneStorage::<2, 64, 2>::new()));
+        let registry = RpcRegistry::new(lanes);
+        registry
+            .register::<MulticastUnaryA, _>(|_context, _request: RpcFrame<[u8; 8]>| async {
+                Ok(Ok(*b"response"))
+            })
+            .expect("register matching endpoint");
+        registry
+            .register::<DifferentInput, _>(|_context, request: RpcFrame<[u8; 4]>| async move {
+                Ok(Ok(*request.view()?))
+            })
+            .expect("register mismatched endpoint");
+
+        let addresses = [address::<MulticastUnaryA>(), address::<DifferentInput>()];
+        assert!(matches!(
+            registry.client().multicast_payload(&addresses),
+            Err(RpcError::MulticastInputMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn multicast_writer_waits_for_every_request_reader() {
+        block_on(async {
+            let lanes = Box::leak(Box::new(RpcLaneStorage::<2, 64, 2>::new()));
+            let registry = RpcRegistry::new(lanes);
+            let allow_second_reader = Rc::new(Cell::new(false));
+
+            registry
+                .register::<MulticastStreamA, _>(
+                    |_context, requests: RpcStream<RpcFrame<[u8; 8]>>| async move {
+                        Ok(RpcStream::new(stream::unfold(
+                            requests,
+                            |mut requests| async move {
+                                requests.next().await.map(|request| {
+                                    let response =
+                                        request.and_then(|frame| frame.view().copied()).map(Ok);
+                                    (response, requests)
+                                })
+                            },
+                        )))
+                    },
+                )
+                .expect("register first streaming endpoint");
+            let handler_gate = Rc::clone(&allow_second_reader);
+            registry
+                .register::<MulticastStreamB, _>(
+                    move |_context, requests: RpcStream<RpcFrame<[u8; 8]>>| {
+                        let gate = Rc::clone(&handler_gate);
+                        async move {
+                            core::future::poll_fn(|_context| {
+                                if gate.get() {
+                                    core::task::Poll::Ready(())
+                                } else {
+                                    core::task::Poll::Pending
+                                }
+                            })
+                            .await;
+                            Ok(RpcStream::new(stream::unfold(
+                                requests,
+                                |mut requests| async move {
+                                    requests.next().await.map(|request| {
+                                        let response =
+                                            request.and_then(|frame| frame.view().copied()).map(Ok);
+                                        (response, requests)
+                                    })
+                                },
+                            )))
+                        }
+                    },
+                )
+                .expect("register second streaming endpoint");
+
+            let addresses = [address::<MulticastStreamA>(), address::<MulticastStreamB>()];
+            let (mut writer, branches) = registry
+                .client()
+                .multicast_payload(&addresses)
+                .expect("prepare streaming multicast");
+            let mut branches = branches.into_iter();
+            let mut branch_a = branches.next().expect("first branch");
+            let mut branch_b = branches.next().expect("second branch");
+
+            writer
+                .write_all(b"frame-01")
+                .await
+                .expect("publish first frame");
+
+            let response_a = branch_a
+                .reader_mut()
+                .read()
+                .await
+                .expect("read first branch")
+                .expect("first branch frame")
+                .expect("first branch success");
+            drop(response_a);
+
+            assert!(poll_once(writer.reserve()).await.is_none());
+
+            allow_second_reader.set(true);
+
+            let response_b = branch_b
+                .reader_mut()
+                .read()
+                .await
+                .expect("read second branch")
+                .expect("second branch frame")
+                .expect("second branch success");
+            drop(response_b);
+
+            let reservation = writer.reserve().await.expect("reserve after every reader");
+            drop(reservation);
+        });
+    }
 }

@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::any::{type_name, TypeId};
 use core::future::Future;
 use core::marker::PhantomData;
@@ -12,8 +13,10 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use super::frame::{write_frame, write_method_error_frame, FramedReader, RpcFrame};
 use super::lane::{LaneReader, LaneWriter, LANE_FRAME_ALIGNMENT};
-use super::payload::{make_payload_call, RpcPayloadReader, RpcPayloadWriter};
-use super::registry::{ErasedRpcHandler, PreparedCall, RpcFuture};
+use super::payload::{
+    attach_input_driver, make_payload_call, RpcMulticastBranch, RpcPayloadReader, RpcPayloadWriter,
+};
+use super::registry::{ErasedRpcHandler, PreparedCalls, RpcFuture};
 use super::{RpcAddress, RpcContext, RpcError, RpcResult};
 
 mod private {
@@ -254,6 +257,12 @@ pub(crate) struct RpcMethodDescriptor {
     method_type_name: &'static str,
     #[getset(get_copy = "pub(crate)")]
     request_frame_size: usize,
+    request_type_id: TypeId,
+    #[getset(get_copy = "pub(crate)")]
+    request_type_name: &'static str,
+    input_mode_type_id: TypeId,
+    #[getset(get_copy = "pub(crate)")]
+    input_mode_type_name: &'static str,
 }
 
 impl RpcMethodDescriptor {
@@ -281,12 +290,29 @@ impl RpcMethodDescriptor {
             method_type_id: TypeId::of::<M>(),
             method_type_name: type_name::<M>(),
             request_frame_size: size_of::<M::Request>(),
+            request_type_id: TypeId::of::<M::Request>(),
+            request_type_name: type_name::<M::Request>(),
+            input_mode_type_id: TypeId::of::<M::Input>(),
+            input_mode_type_name: type_name::<M::Input>(),
         })
+    }
+
+    pub(crate) fn has_same_input(&self, other: &Self) -> bool {
+        self.request_type_id == other.request_type_id
+            && self.input_mode_type_id == other.input_mode_type_id
+    }
+
+    pub(crate) fn accepts_input<T, Mode>(&self) -> bool
+    where
+        T: RpcMessage,
+        Mode: RpcInputMode<T>,
+    {
+        self.request_type_id == TypeId::of::<T>() && self.input_mode_type_id == TypeId::of::<Mode>()
     }
 }
 
 pub(crate) fn make_typed_call<M>(
-    prepared: PreparedCall,
+    prepared: PreparedCalls,
     input: <M::Input as RpcInputMode<M::Request>>::ClientInput,
 ) -> <M::Output as RpcOutputMode<M::Response, M::Error>>::ClientCall
 where
@@ -299,6 +325,20 @@ where
     );
     let responses = RpcStream::new(TypedCallDriver::<M::Response, M::Error>::new(input, reader));
     private::make_client_call::<M::Output, M::Response, M::Error>(responses)
+}
+
+pub(crate) fn make_typed_multicast<T, Mode>(
+    input: <Mode as RpcInputMode<T>>::ClientInput,
+    writer: RpcPayloadWriter,
+    mut branches: Vec<RpcMulticastBranch>,
+) -> Vec<RpcMulticastBranch>
+where
+    T: RpcMessage,
+    Mode: RpcInputMode<T>,
+{
+    let input = encode_stream(private::into_input_stream::<Mode, T>(input), writer);
+    attach_input_driver(&mut branches, input);
+    branches
 }
 
 /// Boxed task-local future returned by a handler implementation.
@@ -349,7 +389,7 @@ where
 ///
 /// This trait is sealed; use [`Unary`] or [`Streaming`].
 pub trait RpcInputMode<T>:
-    private::Sealed + private::InputMode<T, Self::ClientInput, Self::HandlerInput>
+    private::Sealed + private::InputMode<T, Self::ClientInput, Self::HandlerInput> + 'static
 where
     T: RpcMessage,
 {

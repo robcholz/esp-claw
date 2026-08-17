@@ -1,4 +1,4 @@
-//! Transfers image chunks through asynchronous runtime-addressed payload IO.
+//! Category: runtime-addressed payload RPC and full-duplex frame IO.
 
 use claw_event_router::rpc::{
     RpcAddress, RpcFrame, RpcLaneStorage, RpcMethod, RpcPayloadReader, RpcPayloadWriter,

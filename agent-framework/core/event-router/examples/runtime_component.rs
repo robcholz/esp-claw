@@ -1,4 +1,4 @@
-//! Drives EventRouter explicitly while retaining synchronous lifecycle control.
+//! Category: EventRouter component lifecycle and explicit runtime polling.
 
 use core::future::pending;
 

@@ -1,4 +1,4 @@
-//! Demonstrates all four typed RPC request/response cardinality combinations.
+//! Category: typed RPC calls and request/response cardinality.
 
 use claw_event_router::rpc::{
     RpcContext, RpcError, RpcFrame, RpcHandler, RpcHandlerFuture, RpcHandlerInput,

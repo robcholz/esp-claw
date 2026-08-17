@@ -1,13 +1,14 @@
 //! Asynchronous wire-level RPC payload IO over fixed lane frames.
 
 use alloc::rc::Rc;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::marker::PhantomData;
 use core::task::{Context, Poll, Waker};
 
 use super::lane::{BorrowedFrame, LaneFrameKind, LaneIo, LaneReader, LaneWriter, ReservedFrame};
-use super::registry::{PreparedCall, RpcFuture};
-use super::{RpcError, RpcResult};
+use super::registry::{PreparedCalls, RpcFuture};
+use super::{RpcAddress, RpcError, RpcResult};
 
 /// One zero-copy response or method-error frame borrowed from an RPC lane.
 ///
@@ -78,31 +79,41 @@ impl core::fmt::Debug for RpcPayloadWriteFrame<'_> {
 #[derive(Clone, Copy)]
 enum PayloadSide {
     Writer,
-    Reader,
+    Reader(usize),
 }
 
 enum PayloadCallPhase {
-    Acquiring(PreparedCall),
-    Active(RpcFuture<'static>),
+    Acquiring(PreparedCalls),
+    Active,
     Complete,
     Failed(RpcError),
+}
+
+struct PayloadBranchState {
+    handler: Option<RpcFuture<'static>>,
+    response: Option<LaneReader>,
+    alive: bool,
+    complete: bool,
+    error: Option<RpcError>,
+    waker: Option<Waker>,
 }
 
 struct PayloadCallState {
     phase: PayloadCallPhase,
     request: Option<LaneWriter>,
-    response: Option<LaneReader>,
     writer_alive: bool,
-    reader_alive: bool,
     writer_waker: Option<Waker>,
-    reader_waker: Option<Waker>,
+    branches: Vec<PayloadBranchState>,
 }
 
 impl PayloadCallState {
     fn update_waker(&mut self, side: PayloadSide, waker: &Waker) {
         let slot = match side {
             PayloadSide::Writer => &mut self.writer_waker,
-            PayloadSide::Reader => &mut self.reader_waker,
+            PayloadSide::Reader(index) => match self.branches.get_mut(index) {
+                Some(branch) => &mut branch.waker,
+                None => return,
+            },
         };
         if slot
             .as_ref()
@@ -112,10 +123,14 @@ impl PayloadCallState {
         }
     }
 
-    fn take_peer_waker(&mut self, side: PayloadSide) -> Option<Waker> {
+    fn take_peer_wakers(&mut self, side: PayloadSide) -> Vec<Waker> {
         match side {
-            PayloadSide::Writer => self.reader_waker.take(),
-            PayloadSide::Reader => self.writer_waker.take(),
+            PayloadSide::Writer => self
+                .branches
+                .iter_mut()
+                .filter_map(|branch| branch.waker.take())
+                .collect(),
+            PayloadSide::Reader(_) => self.writer_waker.take().into_iter().collect(),
         }
     }
 }
@@ -124,24 +139,60 @@ struct PayloadCallShared {
     state: RefCell<PayloadCallState>,
 }
 
+struct PayloadInputDriver {
+    input: Option<RpcFuture<'static>>,
+    error: Option<RpcError>,
+}
+
+impl PayloadInputDriver {
+    fn poll(&mut self, context: &mut Context<'_>) -> Poll<RpcResult<()>> {
+        if let Some(error) = &self.error {
+            return Poll::Ready(Err(error.clone()));
+        }
+        let Some(input) = self.input.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        match input.as_mut().poll(context) {
+            Poll::Ready(Ok(())) => {
+                self.input = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => {
+                self.input = None;
+                self.error = Some(error.clone());
+                Poll::Ready(Err(error))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 impl PayloadCallShared {
-    fn new(prepared: PreparedCall) -> Self {
+    fn new(prepared: PreparedCalls, branch_count: usize) -> Self {
         Self {
             state: RefCell::new(PayloadCallState {
                 phase: PayloadCallPhase::Acquiring(prepared),
                 request: None,
-                response: None,
                 writer_alive: true,
-                reader_alive: true,
                 writer_waker: None,
-                reader_waker: None,
+                branches: (0..branch_count)
+                    .map(|_| PayloadBranchState {
+                        handler: None,
+                        response: None,
+                        alive: true,
+                        complete: false,
+                        error: None,
+                        waker: None,
+                    })
+                    .collect(),
             }),
         }
     }
 
     fn poll_ready(&self, side: PayloadSide, context: &mut Context<'_>) -> Poll<RpcResult<()>> {
-        let mut completed_handler = None;
-        let (result, peer_waker) = {
+        let mut completed_handlers = Vec::new();
+        let mut handler_wakers = Vec::new();
+        let (result, mut peer_wakers) = {
             let mut state = self.state.borrow_mut();
             state.update_waker(side, context.waker());
             if let PayloadCallPhase::Failed(error) = &state.phase {
@@ -150,7 +201,7 @@ impl PayloadCallShared {
 
             let acquire_poll = match &mut state.phase {
                 PayloadCallPhase::Acquiring(prepared) => Some(prepared.poll_acquire(context)),
-                PayloadCallPhase::Active(_)
+                PayloadCallPhase::Active
                 | PayloadCallPhase::Complete
                 | PayloadCallPhase::Failed(_) => None,
             };
@@ -158,75 +209,134 @@ impl PayloadCallShared {
                 Some(Poll::Pending) => return Poll::Pending,
                 Some(Poll::Ready(Err(error))) => {
                     state.phase = PayloadCallPhase::Failed(error.clone());
-                    let peer = state.take_peer_waker(side);
+                    let peer = state.take_peer_wakers(side);
                     (Poll::Ready(Err(error)), peer)
                 }
-                Some(Poll::Ready(Ok(lane))) => {
+                Some(Poll::Ready(Ok(mut lanes))) => {
                     let PayloadCallPhase::Acquiring(prepared) =
                         core::mem::replace(&mut state.phase, PayloadCallPhase::Complete)
                     else {
                         return Poll::Ready(Err(RpcError::InvalidLaneState));
                     };
-                    let LaneIo {
-                        request_reader,
-                        request_writer,
-                        response_reader,
-                        response_writer,
-                    } = lane;
-                    let handler = prepared.start(request_reader, response_writer);
+                    let targets = prepared.into_targets();
+                    if targets.len() != lanes.len() || targets.len() != state.branches.len() {
+                        return Poll::Ready(Err(RpcError::InvalidLaneState));
+                    }
+                    let Some(source) = lanes.first_mut() else {
+                        return Poll::Ready(Err(RpcError::InvalidLaneState));
+                    };
+                    let mut request_readers = match source.share_request_readers(targets.len()) {
+                        Ok(readers) => readers.into_iter(),
+                        Err(error) => return Poll::Ready(Err(error)),
+                    };
+                    let Some(request_writer) = source.request_writer.take() else {
+                        return Poll::Ready(Err(RpcError::InvalidLaneState));
+                    };
+                    for ((target, lane), branch) in targets
+                        .into_iter()
+                        .zip(lanes)
+                        .zip(state.branches.iter_mut())
+                    {
+                        let Some(request_reader) = request_readers.next() else {
+                            return Poll::Ready(Err(RpcError::InvalidLaneState));
+                        };
+                        let LaneIo {
+                            request_reader: unused_request_reader,
+                            request_writer: unused_request_writer,
+                            response_reader,
+                            response_writer,
+                        } = lane;
+                        drop(unused_request_reader);
+                        drop(unused_request_writer);
+                        branch.handler = Some(target.start(request_reader, response_writer));
+                        branch.response = branch.alive.then_some(response_reader);
+                    }
                     state.request = state.writer_alive.then_some(request_writer);
-                    state.response = state.reader_alive.then_some(response_reader);
-                    state.phase = PayloadCallPhase::Active(handler);
-                    let peer = state.take_peer_waker(side);
-                    let (result, handler, _completed) = Self::poll_handler(&mut state, context);
-                    completed_handler = handler;
+                    state.phase = PayloadCallPhase::Active;
+                    let peer = state.take_peer_wakers(side);
+                    let mut result = Self::poll_handlers(
+                        &mut state,
+                        context,
+                        &mut completed_handlers,
+                        &mut handler_wakers,
+                    );
+                    Self::apply_unicast_writer_error(&state, side, &mut result);
                     (result, peer)
                 }
                 None => {
-                    let (result, handler, completed) = Self::poll_handler(&mut state, context);
-                    completed_handler = handler;
-                    let peer = completed.then(|| state.take_peer_waker(side)).flatten();
+                    let mut result = Self::poll_handlers(
+                        &mut state,
+                        context,
+                        &mut completed_handlers,
+                        &mut handler_wakers,
+                    );
+                    Self::apply_unicast_writer_error(&state, side, &mut result);
+                    let peer = state.take_peer_wakers(side);
                     (result, peer)
                 }
             }
         };
-        drop(completed_handler);
-        if let Some(waker) = peer_waker {
+        drop(completed_handlers);
+        peer_wakers.append(&mut handler_wakers);
+        for waker in peer_wakers {
             waker.wake();
         }
         result
     }
 
-    fn poll_handler(
+    fn poll_handlers(
         state: &mut PayloadCallState,
         context: &mut Context<'_>,
-    ) -> (Poll<RpcResult<()>>, Option<RpcFuture<'static>>, bool) {
-        let handler_poll = match &mut state.phase {
-            PayloadCallPhase::Active(handler) => Some(handler.as_mut().poll(context)),
+        completed: &mut Vec<RpcFuture<'static>>,
+        wakers: &mut Vec<Waker>,
+    ) -> Poll<RpcResult<()>> {
+        match &state.phase {
             PayloadCallPhase::Failed(error) => {
-                return (Poll::Ready(Err(error.clone())), None, false)
+                return Poll::Ready(Err(error.clone()));
             }
-            PayloadCallPhase::Acquiring(_) | PayloadCallPhase::Complete => None,
-        };
-        match handler_poll {
-            Some(Poll::Ready(Ok(()))) => {
-                let phase = core::mem::replace(&mut state.phase, PayloadCallPhase::Complete);
-                let handler = match phase {
-                    PayloadCallPhase::Active(handler) => Some(handler),
-                    _ => None,
-                };
-                (Poll::Ready(Ok(())), handler, true)
+            PayloadCallPhase::Acquiring(_) => return Poll::Pending,
+            PayloadCallPhase::Complete => return Poll::Ready(Ok(())),
+            PayloadCallPhase::Active => {}
+        }
+        for branch in &mut state.branches {
+            let Some(handler) = branch.handler.as_mut() else {
+                continue;
+            };
+            match handler.as_mut().poll(context) {
+                Poll::Ready(Ok(())) => branch.complete = true,
+                Poll::Ready(Err(error)) => {
+                    branch.complete = true;
+                    branch.error = Some(error);
+                }
+                Poll::Pending => continue,
             }
-            Some(Poll::Ready(Err(error))) => {
-                let phase =
-                    core::mem::replace(&mut state.phase, PayloadCallPhase::Failed(error.clone()));
-                let handler = match phase {
-                    PayloadCallPhase::Active(handler) => Some(handler),
-                    _ => None,
-                };
-                (Poll::Ready(Err(error)), handler, true)
+            if let Some(handler) = branch.handler.take() {
+                completed.push(handler);
             }
-            Some(Poll::Pending) | None => (Poll::Ready(Ok(())), None, false),
+            if let Some(waker) = branch.waker.take() {
+                wakers.push(waker);
+            }
+        }
+        if state.branches.iter().all(|branch| branch.complete) {
+            state.phase = PayloadCallPhase::Complete;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn apply_unicast_writer_error(
+        state: &PayloadCallState,
+        side: PayloadSide,
+        result: &mut Poll<RpcResult<()>>,
+    ) {
+        if !matches!(side, PayloadSide::Writer) || state.branches.len() != 1 {
+            return;
+        }
+        if let Some(error) = state
+            .branches
+            .first()
+            .and_then(|branch| branch.error.clone())
+        {
+            *result = Poll::Ready(Err(error));
         }
     }
 
@@ -238,35 +348,50 @@ impl PayloadCallShared {
             .ok_or(RpcError::InvalidLaneState)
     }
 
-    fn take_response(&self) -> RpcResult<LaneReader> {
+    fn take_response(&self, index: usize) -> RpcResult<LaneReader> {
         self.state
             .borrow_mut()
-            .response
-            .take()
+            .branches
+            .get_mut(index)
+            .and_then(|branch| branch.response.take())
             .ok_or(RpcError::InvalidLaneState)
+    }
+
+    fn branch_error(&self, index: usize) -> Option<RpcError> {
+        self.state
+            .borrow()
+            .branches
+            .get(index)
+            .and_then(|branch| branch.error.clone())
     }
 
     fn drop_side(&self, side: PayloadSide) {
         let mut request = None;
         let mut response = None;
-        let peer_waker = {
+        let peer_wakers: Vec<Waker> = {
             let mut state = self.state.borrow_mut();
             match side {
                 PayloadSide::Writer => {
                     state.writer_alive = false;
                     request = state.request.take();
-                    state.reader_waker.take()
+                    state
+                        .branches
+                        .iter_mut()
+                        .filter_map(|branch| branch.waker.take())
+                        .collect()
                 }
-                PayloadSide::Reader => {
-                    state.reader_alive = false;
-                    response = state.response.take();
-                    state.writer_waker.take()
+                PayloadSide::Reader(index) => {
+                    if let Some(branch) = state.branches.get_mut(index) {
+                        branch.alive = false;
+                        response = branch.response.take();
+                    }
+                    state.writer_waker.take().into_iter().collect()
                 }
             }
         };
         drop(request);
         drop(response);
-        if let Some(waker) = peer_waker {
+        for waker in peer_wakers {
             waker.wake();
         }
     }
@@ -402,6 +527,8 @@ impl Drop for RpcPayloadWriter {
 /// Asynchronous response-side payload reader for one runtime-addressed RPC.
 pub struct RpcPayloadReader {
     shared: Rc<PayloadCallShared>,
+    input_driver: Option<Rc<RefCell<PayloadInputDriver>>>,
+    branch_index: usize,
     reader: Option<LaneReader>,
     finished: bool,
 }
@@ -411,10 +538,21 @@ impl RpcPayloadReader {
         if self.finished {
             return Poll::Ready(Ok(()));
         }
-        match self.shared.poll_ready(PayloadSide::Reader, context) {
+        if let Some(driver) = &self.input_driver {
+            if let Poll::Ready(Err(error)) = driver.borrow_mut().poll(context) {
+                return Poll::Ready(Err(error));
+            }
+        }
+        match self
+            .shared
+            .poll_ready(PayloadSide::Reader(self.branch_index), context)
+        {
             Poll::Ready(Ok(())) => {
+                if let Some(error) = self.shared.branch_error(self.branch_index) {
+                    return Poll::Ready(Err(error));
+                }
                 if self.reader.is_none() {
-                    self.reader = Some(self.shared.take_response()?);
+                    self.reader = Some(self.shared.take_response(self.branch_index)?);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -488,14 +626,49 @@ impl core::fmt::Debug for RpcPayloadReader {
 impl Drop for RpcPayloadReader {
     fn drop(&mut self) {
         drop(self.reader.take());
-        self.shared.drop_side(PayloadSide::Reader);
+        self.shared
+            .drop_side(PayloadSide::Reader(self.branch_index));
         self.finished = true;
     }
 }
 
-pub(crate) fn make_payload_call(prepared: PreparedCall) -> (RpcPayloadWriter, RpcPayloadReader) {
+/// One independently readable response branch of a multicast RPC.
+pub struct RpcMulticastBranch {
+    address: RpcAddress,
+    reader: RpcPayloadReader,
+}
+
+impl RpcMulticastBranch {
+    /// Returns the endpoint address represented by this branch.
+    #[must_use]
+    pub fn address(&self) -> &RpcAddress {
+        &self.address
+    }
+
+    /// Returns the branch's independent response reader.
+    pub fn reader_mut(&mut self) -> &mut RpcPayloadReader {
+        &mut self.reader
+    }
+
+    /// Consumes the branch and returns its response reader.
+    #[must_use]
+    pub fn into_reader(self) -> RpcPayloadReader {
+        self.reader
+    }
+}
+
+impl core::fmt::Debug for RpcMulticastBranch {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("RpcMulticastBranch")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn make_payload_call(prepared: PreparedCalls) -> (RpcPayloadWriter, RpcPayloadReader) {
     let frame_capacity = prepared.request_frame_size();
-    let shared = Rc::new(PayloadCallShared::new(prepared));
+    let shared = Rc::new(PayloadCallShared::new(prepared, 1));
     (
         RpcPayloadWriter {
             shared: Rc::clone(&shared),
@@ -505,8 +678,50 @@ pub(crate) fn make_payload_call(prepared: PreparedCall) -> (RpcPayloadWriter, Rp
         },
         RpcPayloadReader {
             shared,
+            input_driver: None,
+            branch_index: 0,
             reader: None,
             finished: false,
         },
     )
+}
+
+pub(crate) fn make_payload_calls(
+    prepared: PreparedCalls,
+    addresses: Vec<RpcAddress>,
+) -> (RpcPayloadWriter, Vec<RpcMulticastBranch>) {
+    let frame_capacity = prepared.request_frame_size();
+    let branch_count = addresses.len();
+    let shared = Rc::new(PayloadCallShared::new(prepared, branch_count));
+    let writer = RpcPayloadWriter {
+        shared: Rc::clone(&shared),
+        writer: None,
+        frame_capacity,
+        closed: false,
+    };
+    let branches = addresses
+        .into_iter()
+        .enumerate()
+        .map(|(branch_index, address)| RpcMulticastBranch {
+            address,
+            reader: RpcPayloadReader {
+                shared: Rc::clone(&shared),
+                input_driver: None,
+                branch_index,
+                reader: None,
+                finished: false,
+            },
+        })
+        .collect();
+    (writer, branches)
+}
+
+pub(crate) fn attach_input_driver(branches: &mut [RpcMulticastBranch], input: RpcFuture<'static>) {
+    let driver = Rc::new(RefCell::new(PayloadInputDriver {
+        input: Some(input),
+        error: None,
+    }));
+    for branch in branches {
+        branch.reader.input_driver = Some(Rc::clone(&driver));
+    }
 }

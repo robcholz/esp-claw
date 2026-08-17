@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::cell::{Ref, RefCell, RefMut};
 use core::future::Future;
 use core::mem::align_of;
@@ -39,9 +40,8 @@ impl<const M: usize> AlignedFrame<M> {
 
 struct StaticPipeState {
     frame: PipeFrameState,
-    reader_open: bool,
+    readers: Vec<PipeReaderState>,
     writer_open: bool,
-    reader_waker: Option<Waker>,
     writer_waker: Option<Waker>,
 }
 
@@ -50,16 +50,37 @@ enum PipeFrameState {
     Empty,
     Reserved,
     Ready { len: usize, kind: LaneFrameKind },
-    Borrowed { len: usize, kind: LaneFrameKind },
+}
+
+struct PipeReaderState {
+    open: bool,
+    frame: PipeReaderFrameState,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipeReaderFrameState {
+    Waiting,
+    Borrowed,
+    Consumed,
+}
+
+impl PipeReaderState {
+    const fn new() -> Self {
+        Self {
+            open: true,
+            frame: PipeReaderFrameState::Consumed,
+            waker: None,
+        }
+    }
 }
 
 impl StaticPipeState {
     const fn new() -> Self {
         Self {
             frame: PipeFrameState::Empty,
-            reader_open: true,
+            readers: Vec::new(),
             writer_open: true,
-            reader_waker: None,
             writer_waker: None,
         }
     }
@@ -81,10 +102,23 @@ impl<const M: usize> StaticPipe<M> {
     fn reset(&self) {
         let mut state = self.state.borrow_mut();
         state.frame = PipeFrameState::Empty;
-        state.reader_open = true;
+        state.readers.clear();
+        state.readers.push(PipeReaderState::new());
         state.writer_open = true;
-        state.reader_waker = None;
         state.writer_waker = None;
+    }
+
+    fn configure_readers(&self, count: usize) -> RpcResult<()> {
+        if count == 0 {
+            return Err(RpcError::InvalidLaneState);
+        }
+        let mut state = self.state.borrow_mut();
+        if state.frame != PipeFrameState::Empty {
+            return Err(RpcError::InvalidLaneState);
+        }
+        state.readers.clear();
+        state.readers.resize_with(count, PipeReaderState::new);
+        Ok(())
     }
 
     fn poll_reserve_frame(
@@ -95,7 +129,7 @@ impl<const M: usize> StaticPipe<M> {
         if !state.writer_open {
             return Poll::Ready(Err(RpcError::FrameWriterClosed));
         }
-        if !state.reader_open {
+        if !state.readers.iter().any(|reader| reader.open) {
             return Poll::Ready(Err(RpcError::FrameReaderClosed));
         }
         if state.frame != PipeFrameState::Empty {
@@ -115,16 +149,16 @@ impl<const M: usize> StaticPipe<M> {
         &self,
         length: usize,
         kind: LaneFrameKind,
-    ) -> (RpcResult<()>, Option<Waker>) {
+    ) -> (RpcResult<()>, Vec<Waker>) {
         let mut state = self.state.borrow_mut();
         if state.frame != PipeFrameState::Reserved {
-            return (Err(RpcError::InvalidFrameState), None);
+            return (Err(RpcError::InvalidFrameState), Vec::new());
         }
         if !state.writer_open {
-            return (Err(RpcError::FrameWriterClosed), None);
+            return (Err(RpcError::FrameWriterClosed), Vec::new());
         }
-        if !state.reader_open {
-            return (Err(RpcError::FrameReaderClosed), None);
+        if !state.readers.iter().any(|reader| reader.open) {
+            return (Err(RpcError::FrameReaderClosed), Vec::new());
         }
         if length > M {
             return (
@@ -132,12 +166,19 @@ impl<const M: usize> StaticPipe<M> {
                     size: length,
                     capacity: M,
                 }),
-                None,
+                Vec::new(),
             );
         }
 
         state.frame = PipeFrameState::Ready { len: length, kind };
-        (Ok(()), state.reader_waker.take())
+        let mut wakers = Vec::new();
+        for reader in state.readers.iter_mut().filter(|reader| reader.open) {
+            reader.frame = PipeReaderFrameState::Waiting;
+            if let Some(waker) = reader.waker.take() {
+                wakers.push(waker);
+            }
+        }
+        (Ok(()), wakers)
     }
 
     fn cancel_reserved_frame(&self) -> Option<Waker> {
@@ -149,59 +190,103 @@ impl<const M: usize> StaticPipe<M> {
         state.writer_waker.take()
     }
 
-    fn poll_borrow_frame(&'static self, context: &mut Context<'_>) -> BorrowedLaneFramePoll {
+    fn poll_borrow_frame(
+        &'static self,
+        reader_id: usize,
+        context: &mut Context<'_>,
+    ) -> BorrowedLaneFramePoll {
         let mut state = self.state.borrow_mut();
         let (length, kind) = match state.frame {
-            PipeFrameState::Borrowed { .. } => {
-                update_waker(&mut state.reader_waker, context.waker());
-                return Poll::Pending;
-            }
             PipeFrameState::Empty | PipeFrameState::Reserved => {
                 if !state.writer_open && state.frame == PipeFrameState::Empty {
                     return Poll::Ready(Ok(None));
                 }
-                update_waker(&mut state.reader_waker, context.waker());
+                let Some(reader) = state.readers.get_mut(reader_id) else {
+                    return Poll::Ready(Err(RpcError::InvalidLaneState));
+                };
+                update_waker(&mut reader.waker, context.waker());
                 return Poll::Pending;
             }
             PipeFrameState::Ready { len, kind } => (len, kind),
         };
-        state.frame = PipeFrameState::Borrowed { len: length, kind };
+        let Some(reader) = state.readers.get_mut(reader_id) else {
+            return Poll::Ready(Err(RpcError::InvalidLaneState));
+        };
+        if !reader.open {
+            return Poll::Ready(Ok(None));
+        }
+        if reader.frame != PipeReaderFrameState::Waiting {
+            update_waker(&mut reader.waker, context.waker());
+            return Poll::Pending;
+        }
+        reader.frame = PipeReaderFrameState::Borrowed;
         drop(state);
 
         match Ref::filter_map(self.bytes.borrow(), |frame| frame.bytes.get(..length)) {
             Ok(bytes) => Poll::Ready(Ok(Some((bytes, kind)))),
             Err(_) => {
-                self.state.borrow_mut().frame = PipeFrameState::Ready { len: length, kind };
+                let mut state = self.state.borrow_mut();
+                if let Some(reader) = state.readers.get_mut(reader_id) {
+                    reader.frame = PipeReaderFrameState::Waiting;
+                }
                 Poll::Ready(Err(RpcError::InvalidFrameState))
             }
         }
     }
 
-    fn release_borrowed_frame(&self) -> (Option<Waker>, Option<Waker>) {
+    fn release_borrowed_frame(&self, reader_id: usize) -> (Option<Waker>, Vec<Waker>) {
         let mut state = self.state.borrow_mut();
-        if !matches!(state.frame, PipeFrameState::Borrowed { .. }) {
-            return (None, None);
+        let Some(reader) = state.readers.get_mut(reader_id) else {
+            return (None, Vec::new());
         };
-        state.frame = PipeFrameState::Empty;
-        (state.writer_waker.take(), state.reader_waker.take())
+        if reader.frame != PipeReaderFrameState::Borrowed {
+            return (None, Vec::new());
+        }
+        reader.frame = PipeReaderFrameState::Consumed;
+        Self::finish_frame_if_consumed(&mut state)
     }
 
-    fn close_writer(&self) -> Option<Waker> {
+    fn close_writer(&self) -> Vec<Waker> {
         let mut state = self.state.borrow_mut();
         state.writer_open = false;
-        state.reader_waker.take()
+        state
+            .readers
+            .iter_mut()
+            .filter_map(|reader| reader.waker.take())
+            .collect()
     }
 
-    fn close_reader(&self) -> Option<Waker> {
+    fn close_reader(&self, reader_id: usize) -> Option<Waker> {
         let mut state = self.state.borrow_mut();
-        state.reader_open = false;
-        state.writer_waker.take()
+        let reader = state.readers.get_mut(reader_id)?;
+        reader.open = false;
+        reader.waker = None;
+        Self::finish_frame_if_consumed(&mut state).0
+    }
+
+    fn finish_frame_if_consumed(state: &mut StaticPipeState) -> (Option<Waker>, Vec<Waker>) {
+        let complete = matches!(state.frame, PipeFrameState::Ready { .. })
+            && state.readers.iter().all(|reader| {
+                reader.frame == PipeReaderFrameState::Consumed
+                    || (!reader.open && reader.frame != PipeReaderFrameState::Borrowed)
+            });
+        if !complete {
+            return (None, Vec::new());
+        }
+        state.frame = PipeFrameState::Empty;
+        let writer = state.writer_waker.take();
+        let readers = state
+            .readers
+            .iter_mut()
+            .filter_map(|reader| reader.waker.take())
+            .collect();
+        (writer, readers)
     }
 }
 
 struct LaneState {
     owner: LaneOwner,
-    handles: u8,
+    handles: usize,
 }
 
 impl LaneState {
@@ -220,6 +305,7 @@ impl LaneState {
 
 struct WaiterState {
     ticket: Option<u64>,
+    requested: usize,
     waker: Option<Waker>,
 }
 
@@ -227,6 +313,7 @@ impl WaiterState {
     const fn new() -> Self {
         Self {
             ticket: None,
+            requested: 0,
             waker: None,
         }
     }
@@ -247,16 +334,18 @@ impl<const N: usize, const Q: usize> PoolState<N, Q> {
         }
     }
 
-    fn free_lane(&self) -> Option<usize> {
+    fn free_lane_count(&self) -> usize {
         self.lanes
             .iter()
-            .position(|lane| lane.owner == LaneOwner::Free)
+            .filter(|lane| lane.owner == LaneOwner::Free)
+            .count()
     }
 
-    fn reserved_lane(&self, ticket: u64) -> Option<usize> {
+    fn reserved_lane_count(&self, ticket: u64) -> usize {
         self.lanes
             .iter()
-            .position(|lane| lane.owner == LaneOwner::Reserved(ticket))
+            .filter(|lane| lane.owner == LaneOwner::Reserved(ticket))
+            .count()
     }
 
     fn waiter_index(&self, ticket: u64) -> Option<usize> {
@@ -292,30 +381,51 @@ impl<const N: usize, const Q: usize> PoolState<N, Q> {
             .get_mut(index)
             .ok_or(RpcError::InvalidLaneState)?;
         waiter.ticket = None;
+        waiter.requested = 0;
         Ok(waiter.waker.take())
     }
 
-    fn reserve_lane_for_next_waiter(&mut self, lane_index: usize) -> RpcResult<Option<Waker>> {
+    fn reserve_for_next_waiter(&mut self) -> RpcResult<Option<Waker>> {
         let Some(waiter_index) = self.next_waiter_index() else {
-            let lane = self
-                .lanes
-                .get_mut(lane_index)
-                .ok_or(RpcError::InvalidLaneState)?;
-            lane.owner = LaneOwner::Free;
             return Ok(None);
         };
-        let waiter = self
+        let (ticket, requested) = {
+            let waiter = self
+                .waiters
+                .get(waiter_index)
+                .ok_or(RpcError::InvalidLaneState)?;
+            (
+                waiter.ticket.ok_or(RpcError::InvalidLaneState)?,
+                waiter.requested,
+            )
+        };
+        if self.reserved_lane_count(ticket) != 0 {
+            return Ok(None);
+        }
+        if self.free_lane_count() < requested {
+            return Ok(None);
+        }
+        let mut remaining = requested;
+        for lane in self
+            .lanes
+            .iter_mut()
+            .filter(|lane| lane.owner == LaneOwner::Free)
+        {
+            if remaining == 0 {
+                break;
+            }
+            lane.owner = LaneOwner::Reserved(ticket);
+            remaining = remaining.saturating_sub(1);
+        }
+        if remaining != 0 {
+            return Err(RpcError::InvalidLaneState);
+        }
+        Ok(self
             .waiters
             .get_mut(waiter_index)
-            .ok_or(RpcError::InvalidLaneState)?;
-        let ticket = waiter.ticket.ok_or(RpcError::InvalidLaneState)?;
-        let waker = waiter.waker.take();
-        let lane = self
-            .lanes
-            .get_mut(lane_index)
-            .ok_or(RpcError::InvalidLaneState)?;
-        lane.owner = LaneOwner::Reserved(ticket);
-        Ok(waker)
+            .ok_or(RpcError::InvalidLaneState)?
+            .waker
+            .take())
     }
 }
 
@@ -380,6 +490,7 @@ struct BorrowedFrameLease {
     pool: &'static dyn LanePool,
     lane: usize,
     direction: RpcDirection,
+    reader_id: usize,
 }
 
 impl BorrowedFrame {
@@ -388,6 +499,7 @@ impl BorrowedFrame {
         pool: &'static dyn LanePool,
         lane: usize,
         direction: RpcDirection,
+        reader_id: usize,
         kind: LaneFrameKind,
     ) -> Self {
         Self {
@@ -396,6 +508,7 @@ impl BorrowedFrame {
                 pool,
                 lane,
                 direction,
+                reader_id,
             },
             kind,
         }
@@ -408,7 +521,8 @@ impl BorrowedFrame {
 
 impl Drop for BorrowedFrameLease {
     fn drop(&mut self) {
-        self.pool.release_borrowed_frame(self.lane, self.direction);
+        self.pool
+            .release_borrowed_frame(self.lane, self.direction, self.reader_id);
         self.pool.release_handle(self.lane);
     }
 }
@@ -507,17 +621,19 @@ impl Drop for FrameReservation {
 }
 
 pub(crate) trait LanePool {
-    fn poll_acquire(
+    fn poll_acquire_many(
         &self,
         token: &mut Option<u64>,
         nested: bool,
+        count: usize,
         context: &mut Context<'_>,
-    ) -> Poll<RpcResult<usize>>;
+    ) -> Poll<RpcResult<Vec<usize>>>;
     fn cancel_waiter(&self, token: u64);
     fn poll_borrow_frame(
         &'static self,
         lane: usize,
         direction: RpcDirection,
+        reader_id: usize,
         context: &mut Context<'_>,
     ) -> Poll<RpcResult<Option<BorrowedFrame>>>;
     fn poll_reserve_frame(
@@ -534,32 +650,60 @@ pub(crate) trait LanePool {
         kind: LaneFrameKind,
     ) -> RpcResult<()>;
     fn cancel_reserved_frame(&self, lane: usize, direction: RpcDirection);
-    fn close_reader(&self, lane: usize, direction: RpcDirection);
+    fn configure_readers(
+        &self,
+        lane: usize,
+        direction: RpcDirection,
+        count: usize,
+    ) -> RpcResult<()>;
+    fn close_reader(&self, lane: usize, direction: RpcDirection, reader_id: usize);
     fn close_writer(&self, lane: usize, direction: RpcDirection);
-    fn release_borrowed_frame(&self, lane: usize, direction: RpcDirection);
+    fn release_borrowed_frame(&self, lane: usize, direction: RpcDirection, reader_id: usize);
     fn retain_handle(&self, lane: usize) -> RpcResult<()>;
     fn release_handle(&self, lane: usize);
 }
 
 impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage<N, M, Q> {
-    fn poll_acquire(
+    fn poll_acquire_many(
         &self,
         token: &mut Option<u64>,
         nested: bool,
+        count: usize,
         context: &mut Context<'_>,
-    ) -> Poll<RpcResult<usize>> {
+    ) -> Poll<RpcResult<Vec<usize>>> {
+        if count == 0 || count > N {
+            return Poll::Ready(Err(RpcError::LaneBatchTooLarge {
+                requested: count,
+                limit: N,
+            }));
+        }
         let mut state = self.state.borrow_mut();
         if let Some(ticket) = *token {
-            if let Some(index) = state.reserved_lane(ticket) {
+            if state.reserved_lane_count(ticket) == count {
+                let indices: Vec<_> = state
+                    .lanes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, lane)| {
+                        (lane.owner == LaneOwner::Reserved(ticket)).then_some(index)
+                    })
+                    .collect();
                 if let Err(error) = state.clear_waiter(ticket) {
                     return Poll::Ready(Err(error));
                 }
-                if let Err(error) = state.activate_lane(index) {
-                    return Poll::Ready(Err(error));
+                for &index in &indices {
+                    if let Err(error) = state.activate_lane(index) {
+                        return Poll::Ready(Err(error));
+                    }
                 }
                 *token = None;
                 drop(state);
-                return Poll::Ready(self.reset_lane(index).map(|()| index));
+                for &index in &indices {
+                    if let Err(error) = self.reset_lane(index) {
+                        return Poll::Ready(Err(error));
+                    }
+                }
+                return Poll::Ready(Ok(indices));
             }
             let Some(waiter_index) = state.waiter_index(ticket) else {
                 return Poll::Ready(Err(RpcError::InvalidLaneState));
@@ -571,12 +715,26 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
             return Poll::Pending;
         }
 
-        if let Some(index) = state.free_lane() {
-            if let Err(error) = state.activate_lane(index) {
-                return Poll::Ready(Err(error));
+        if state.next_waiter_index().is_none() && state.free_lane_count() >= count {
+            let indices: Vec<_> = state
+                .lanes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, lane)| (lane.owner == LaneOwner::Free).then_some(index))
+                .take(count)
+                .collect();
+            for &index in &indices {
+                if let Err(error) = state.activate_lane(index) {
+                    return Poll::Ready(Err(error));
+                }
             }
             drop(state);
-            return Poll::Ready(self.reset_lane(index).map(|()| index));
+            for &index in &indices {
+                if let Err(error) = self.reset_lane(index) {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            return Poll::Ready(Ok(indices));
         }
         if nested {
             return Poll::Ready(Err(RpcError::NestedLaneExhausted { limit: N }));
@@ -597,6 +755,7 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
             return Poll::Ready(Err(RpcError::InvalidLaneState));
         };
         waiter.ticket = Some(ticket);
+        waiter.requested = count;
         update_waker(&mut waiter.waker, context.waker());
         *token = Some(ticket);
         Poll::Pending
@@ -606,8 +765,14 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
         let waker = {
             let mut state = self.state.borrow_mut();
             let _removed_waker = state.clear_waiter(token).ok().flatten();
-            let reserved = state.reserved_lane(token);
-            reserved.and_then(|index| state.reserve_lane_for_next_waiter(index).ok().flatten())
+            for lane in state
+                .lanes
+                .iter_mut()
+                .filter(|lane| lane.owner == LaneOwner::Reserved(token))
+            {
+                lane.owner = LaneOwner::Free;
+            }
+            state.reserve_for_next_waiter().ok().flatten()
         };
         if let Some(waker) = waker {
             waker.wake();
@@ -618,20 +783,21 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
         &'static self,
         lane: usize,
         direction: RpcDirection,
+        reader_id: usize,
         context: &mut Context<'_>,
     ) -> Poll<RpcResult<Option<BorrowedFrame>>> {
         let Some(pipe) = self.pipe(lane, direction) else {
             return Poll::Ready(Err(RpcError::InvalidLaneState));
         };
-        match pipe.poll_borrow_frame(context) {
+        match pipe.poll_borrow_frame(reader_id, context) {
             Poll::Ready(Ok(Some((bytes, kind)))) => {
                 if let Err(error) = self.retain_handle(lane) {
                     drop(bytes);
-                    self.release_borrowed_frame(lane, direction);
+                    self.release_borrowed_frame(lane, direction, reader_id);
                     return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok(Some(BorrowedFrame::new(
-                    bytes, self, lane, direction, kind,
+                    bytes, self, lane, direction, reader_id, kind,
                 ))))
             }
             Poll::Ready(Ok(None)) => Poll::Ready(Ok(None)),
@@ -668,8 +834,8 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
         let Some(pipe) = self.pipe(lane, direction) else {
             return Err(RpcError::InvalidLaneState);
         };
-        let (result, waker) = pipe.commit_reserved_frame(length, kind);
-        if let Some(waker) = waker {
+        let (result, wakers) = pipe.commit_reserved_frame(length, kind);
+        for waker in wakers {
             waker.wake();
         }
         result
@@ -684,33 +850,45 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
         }
     }
 
-    fn close_reader(&self, lane: usize, direction: RpcDirection) {
+    fn configure_readers(
+        &self,
+        lane: usize,
+        direction: RpcDirection,
+        count: usize,
+    ) -> RpcResult<()> {
+        self.pipe(lane, direction)
+            .ok_or(RpcError::InvalidLaneState)?
+            .configure_readers(count)
+    }
+
+    fn close_reader(&self, lane: usize, direction: RpcDirection, reader_id: usize) {
         let waker = self
             .pipe(lane, direction)
-            .and_then(StaticPipe::close_reader);
+            .and_then(|pipe| pipe.close_reader(reader_id));
         if let Some(waker) = waker {
             waker.wake();
         }
     }
 
     fn close_writer(&self, lane: usize, direction: RpcDirection) {
-        let waker = self
+        let wakers = self
             .pipe(lane, direction)
-            .and_then(StaticPipe::close_writer);
-        if let Some(waker) = waker {
+            .map(StaticPipe::close_writer)
+            .unwrap_or_default();
+        for waker in wakers {
             waker.wake();
         }
     }
 
-    fn release_borrowed_frame(&self, lane: usize, direction: RpcDirection) {
+    fn release_borrowed_frame(&self, lane: usize, direction: RpcDirection, reader_id: usize) {
         let Some(pipe) = self.pipe(lane, direction) else {
             return;
         };
-        let (writer_waker, reader_waker) = pipe.release_borrowed_frame();
+        let (writer_waker, reader_wakers) = pipe.release_borrowed_frame(reader_id);
         if let Some(waker) = writer_waker {
             waker.wake();
         }
-        if let Some(waker) = reader_waker {
+        for waker in reader_wakers {
             waker.wake();
         }
     }
@@ -742,10 +920,10 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
                 _ => false,
             };
             if released {
-                state
-                    .reserve_lane_for_next_waiter(lane_index)
-                    .ok()
-                    .flatten()
+                if let Some(lane) = state.lanes.get_mut(lane_index) {
+                    lane.owner = LaneOwner::Free;
+                }
+                state.reserve_for_next_waiter().ok().flatten()
             } else {
                 None
             }
@@ -756,26 +934,28 @@ impl<const N: usize, const M: usize, const Q: usize> LanePool for RpcLaneStorage
     }
 }
 
-pub(crate) struct LaneAcquire {
+pub(crate) struct LaneAcquireSet {
     pool: &'static dyn LanePool,
     nested: bool,
+    count: usize,
     token: Option<u64>,
     finished: bool,
 }
 
-impl LaneAcquire {
-    pub(crate) fn new(pool: &'static dyn LanePool, nested: bool) -> Self {
+impl LaneAcquireSet {
+    pub(crate) fn new(pool: &'static dyn LanePool, nested: bool, count: usize) -> Self {
         Self {
             pool,
             nested,
+            count,
             token: None,
             finished: false,
         }
     }
 }
 
-impl Future for LaneAcquire {
-    type Output = RpcResult<LaneIo>;
+impl Future for LaneAcquireSet {
+    type Output = RpcResult<Vec<LaneIo>>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -784,11 +964,14 @@ impl Future for LaneAcquire {
         }
         match this
             .pool
-            .poll_acquire(&mut this.token, this.nested, context)
+            .poll_acquire_many(&mut this.token, this.nested, this.count, context)
         {
-            Poll::Ready(Ok(index)) => {
+            Poll::Ready(Ok(indices)) => {
                 this.finished = true;
-                Poll::Ready(Ok(LaneIo::new(this.pool, index)))
+                Poll::Ready(Ok(indices
+                    .into_iter()
+                    .map(|index| LaneIo::new(this.pool, index))
+                    .collect()))
             }
             Poll::Ready(Err(error)) => {
                 this.finished = true;
@@ -799,7 +982,7 @@ impl Future for LaneAcquire {
     }
 }
 
-impl Drop for LaneAcquire {
+impl Drop for LaneAcquireSet {
     fn drop(&mut self) {
         if let Some(token) = self.token.take() {
             self.pool.cancel_waiter(token);
@@ -808,8 +991,8 @@ impl Drop for LaneAcquire {
 }
 
 pub(crate) struct LaneIo {
-    pub(crate) request_reader: LaneReader,
-    pub(crate) request_writer: LaneWriter,
+    pub(crate) request_reader: Option<LaneReader>,
+    pub(crate) request_writer: Option<LaneWriter>,
     pub(crate) response_reader: LaneReader,
     pub(crate) response_writer: LaneWriter,
 }
@@ -817,11 +1000,32 @@ pub(crate) struct LaneIo {
 impl LaneIo {
     fn new(pool: &'static dyn LanePool, lane: usize) -> Self {
         Self {
-            request_reader: LaneReader::new(pool, lane, RpcDirection::Request),
-            request_writer: LaneWriter::new(pool, lane, RpcDirection::Request),
+            request_reader: Some(LaneReader::new(pool, lane, RpcDirection::Request)),
+            request_writer: Some(LaneWriter::new(pool, lane, RpcDirection::Request)),
             response_reader: LaneReader::new(pool, lane, RpcDirection::Response),
             response_writer: LaneWriter::new(pool, lane, RpcDirection::Response),
         }
+    }
+
+    pub(crate) fn share_request_readers(&mut self, count: usize) -> RpcResult<Vec<LaneReader>> {
+        let request_reader = self
+            .request_reader
+            .take()
+            .ok_or(RpcError::InvalidLaneState)?;
+        let pool = request_reader.pool;
+        let lane = request_reader.lane;
+        pool.configure_readers(lane, RpcDirection::Request, count)?;
+        let mut readers = Vec::with_capacity(count);
+        readers.push(request_reader);
+        for reader_id in 1..count {
+            readers.push(LaneReader::additional(
+                pool,
+                lane,
+                RpcDirection::Request,
+                reader_id,
+            )?);
+        }
+        Ok(readers)
     }
 }
 
@@ -829,6 +1033,7 @@ pub(crate) struct LaneReader {
     pool: &'static dyn LanePool,
     lane: usize,
     direction: RpcDirection,
+    reader_id: usize,
 }
 
 impl LaneReader {
@@ -837,7 +1042,23 @@ impl LaneReader {
             pool,
             lane,
             direction,
+            reader_id: 0,
         }
+    }
+
+    fn additional(
+        pool: &'static dyn LanePool,
+        lane: usize,
+        direction: RpcDirection,
+        reader_id: usize,
+    ) -> RpcResult<Self> {
+        pool.retain_handle(lane)?;
+        Ok(Self {
+            pool,
+            lane,
+            direction,
+            reader_id,
+        })
     }
 
     pub(crate) fn poll_borrow_frame(
@@ -845,13 +1066,14 @@ impl LaneReader {
         context: &mut Context<'_>,
     ) -> Poll<RpcResult<Option<BorrowedFrame>>> {
         self.pool
-            .poll_borrow_frame(self.lane, self.direction, context)
+            .poll_borrow_frame(self.lane, self.direction, self.reader_id, context)
     }
 }
 
 impl Drop for LaneReader {
     fn drop(&mut self) {
-        self.pool.close_reader(self.lane, self.direction);
+        self.pool
+            .close_reader(self.lane, self.direction, self.reader_id);
         self.pool.release_handle(self.lane);
     }
 }
@@ -893,5 +1115,42 @@ fn update_waker(slot: &mut Option<Waker>, waker: &Waker) {
         .is_none_or(|registered| !registered.will_wake(waker))
     {
         *slot = Some(waker.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    #![allow(missing_docs)]
+
+    use alloc::boxed::Box;
+    use futures_lite::future::{block_on, poll_once};
+
+    use super::*;
+
+    #[test]
+    fn batch_acquisition_waits_for_all_lanes_without_loaning_free_lane_out_of_order() {
+        block_on(async {
+            let storage = Box::leak(Box::new(RpcLaneStorage::<2, 16, 2>::new()));
+            let pool: &'static dyn LanePool = storage;
+            let held = LaneAcquireSet::new(pool, false, 1)
+                .await
+                .expect("acquire one lane");
+
+            let mut batch = LaneAcquireSet::new(pool, false, 2);
+            assert!(poll_once(&mut batch).await.is_none());
+
+            let mut later_single = LaneAcquireSet::new(pool, false, 1);
+            assert!(poll_once(&mut later_single).await.is_none());
+
+            drop(held);
+            let batch_lanes = batch.await.expect("atomically acquire both lanes");
+            assert_eq!(batch_lanes.len(), 2);
+            assert!(poll_once(&mut later_single).await.is_none());
+
+            drop(batch_lanes);
+            let single_lane = later_single.await.expect("acquire after older batch");
+            assert_eq!(single_lane.len(), 1);
+        });
     }
 }

@@ -1,4 +1,4 @@
-//! Demonstrates nested call context, self-call protection, and registration lifecycle.
+//! Category: nested RPC calls, call context, and endpoint registration lifecycle.
 
 use claw_event_router::rpc::{
     RpcContext, RpcError, RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, RpcResult, Unary,

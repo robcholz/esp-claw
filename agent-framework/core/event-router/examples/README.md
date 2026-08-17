@@ -1,25 +1,37 @@
-# Event Router RPC examples
+# Event Router examples
 
-These examples cover the complete RPC baseline exposed by `claw-event-router`.
+Examples are organized by public API category. Each file should teach one
+coherent workflow; transport edge cases and error matrices belong in tests.
 
-| Example | What it demonstrates |
+## RPC calls
+
+| Example | Purpose |
 | --- | --- |
-| `typed_rpc` | Fixed-layout Zerocopy RPC, registry group/RPC discovery, lane-backed `RpcFrame<T>` views, and all four unary/streaming combinations through one `RpcClient::call::<M>()` API |
-| `payload_rpc` | Calling one typed streaming RPC by runtime address with async `write`/`write_all`/`close` and `read`, including full-duplex file/image chunk backpressure and zero-copy response frames |
-| `nested_and_lifecycle` | Calls made through `RpcContext`, call-chain metadata, direct self-call rejection, registration tokens, and unregister behavior |
-| `errors` | Duplicate registration, typed signature validation, and fixed-layout method errors |
-| `static_lanes` | Fixed `N x M` lane storage, bounded root waiters, lane backpressure, and lane reuse |
-| `component_runtime` | Explicitly polling EventRouter alongside application control, then synchronously unloading a Component between polls |
+| `rpc_typed` | Typed unary/streaming calls, all input/output cardinality combinations, registry discovery, and zero-copy `RpcFrame<T>` views |
+| `rpc_payload` | Calling a typed endpoint by runtime address through `RpcPayloadWriter` and `RpcPayloadReader` |
+| `rpc_multicast` | Typed and runtime-addressed request-side multicast, heterogeneous outputs, independent response branches, shared request frames, and backpressure |
+| `rpc_nested` | Nested calls through `RpcContext`, call-chain identity, self-call rejection, and endpoint registration lifetime |
 
-Run one example from the `agent-framework` workspace root:
+Start with `rpc_typed`, then choose `rpc_payload` or `rpc_multicast` when the
+caller has runtime addresses or multiple targets. `rpc_nested` covers handler-
+to-handler calls and lifecycle details rather than ordinary client usage.
+
+## EventRouter runtime
+
+| Example | Purpose |
+| --- | --- |
+| `runtime_component` | Explicitly polling `EventRouter` alongside application control and calling synchronous `load`/`unload` between polls |
+
+## Run
+
+Run examples from the `agent-framework` workspace root:
 
 ```console
-cargo run -p claw-event-router --example typed_rpc
-cargo run -p claw-event-router --example payload_rpc
-cargo run -p claw-event-router --example nested_and_lifecycle
-cargo run -p claw-event-router --example errors
-cargo run -p claw-event-router --example static_lanes
-cargo run -p claw-event-router --example component_runtime
+cargo run -p claw-event-router --example rpc_typed
+cargo run -p claw-event-router --example rpc_payload
+cargo run -p claw-event-router --example rpc_multicast
+cargo run -p claw-event-router --example rpc_nested
+cargo run -p claw-event-router --example runtime_component
 ```
 
 Compile every example without running it:
@@ -34,12 +46,11 @@ linked into normal `claw-event-router` library or firmware builds.
 
 Every registry receives application-lifetime `RpcLaneStorage<N, M, Q>`. `N`
 bounds active calls, each lane owns one `M`-byte request frame and one `M`-byte
-response frame, and `Q` bounds queued root calls. The examples place this
-zero-initialized storage directly in static memory with `ConstStaticCell`, the
-same no-heap placement model intended for firmware.
+response frame, and `Q` bounds queued root calls. Examples place this storage in
+static memory with `ConstStaticCell`, matching the intended firmware placement.
 
-Typed request, response, and method-error structs derive Zerocopy's `TryFromBytes`,
-`IntoBytes`, `KnownLayout`, and `Immutable` traits. Handlers and clients receive
-`RpcFrame<T>` and call `view()` to borrow `&T` directly from the lane. A retained
-frame retains its lane, so examples copy any value that must outlive the frame
-and drop the frame before starting work that may need another lane.
+Typed request, response, and method-error structs derive Zerocopy's
+`TryFromBytes`, `IntoBytes`, `KnownLayout`, and `Immutable` traits. A retained
+`RpcFrame<T>` or `RpcPayloadFrame` retains its lane, so copy values that must
+outlive the frame and drop the frame before starting work that may need another
+lane.

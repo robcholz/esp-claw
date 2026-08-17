@@ -13,12 +13,14 @@
                      │
           Components (Gateway/Agent/...)
                      │
+               EventEmitter
+                     │
               EventRouter Runtime
           ┌────────────┴────────────┐
           │                         │
      RpcRegistry             WorkflowRuntime
           │                         │
-         RPC                 Workflow JSON
+ internal.emit + RPC         Workflow JSON
 ```
 
 RPC 是最底层的调用协议。
@@ -34,7 +36,9 @@ WorkflowRuntime
 
 * `RpcRegistry` 管理所有可调用的 RPC；
 * `WorkflowRuntime` 管理并解释执行 Workflow JSON；
-* `WorkflowRuntime` 本身也是一个 Component，并在 EventRouter 构造时注册到 `RpcRegistry`。
+* `EventEmitter` 将 typed Event 编码到唯一的 `internal.emit` RPC；
+* `WorkflowRuntime` 本身也是一个 Component，并在 EventRouter 构造时注册
+  `internal.emit` 等内建 RPC。
 
 ## Rust package 和 module 边界
 
@@ -44,7 +48,7 @@ WorkflowRuntime
 claw-event-router
 ├── rpc/          # typed RPC、runtime wire calls、registry、static lanes
 ├── workflow/     # Workflow 定义、匹配和解释执行
-├── event/        # Event 数据模型与 emit 入口
+├── event/        # typed Event、EventEmitter 和 internal.emit wire protocol
 ├── component/    # Component 生命周期与 registration
 └── runtime       # EventRouter 组合根
 ```
@@ -230,6 +234,47 @@ Runtime caller 可以根据 catalog/schema 将动态参数直接编码进 lane�
 lane。成功 response 使用普通 frame，typed method error 使用 pipe metadata 标记并终止
 response stream，payload 内不增加 header。
 
+## Request-side multicast
+
+当同一份 request 需要交给多个 address 时，RPC 提供 request-side multicast。所有目标只要求
+`Request` 类型和 `Input` cardinality 相同；它们的 `Response`、`Error` 和 `Output` 可以各不
+相同：
+
+```rust
+let branches = client.multicast::<EventFrame, Streaming>(&addresses, input)?;
+
+let (mut writer, branches) = client.multicast_payload(&addresses)?;
+```
+
+typed `multicast::<Request, Input>()` 只对共享输入做 typed 编码。因为目标输出类型可以不同，
+返回值是按输入 address 顺序排列的 `Vec<RpcMulticastBranch>`；每个 branch 保存自己的 address
+和普通 `RpcPayloadReader`。poll 任意 branch 都会协同推进共享 request encoder 和所有 handler，
+不需要 implicit executor。`multicast_payload()` 则直接返回一个普通 `RpcPayloadWriter` 和这些
+独立 response branches。
+
+multicast 不是把 request 复制进 N 个 lane。一个 call set 只建立一个 request pipe 和 N 个
+reader lease；所有 handler 借用同一块 frame bytes。只有所有仍存活的 request reader 都消费或
+释放当前 frame 后，writer 才能复用这块 request storage。每个 target 仍占有自己的 response
+pipe，因此 response、method error、EOF 和 caller 读取进度彼此独立：
+
+```text
+one RpcPayloadWriter
+        │
+one shared request pipe/frame
+    ┌───┴───────────┐
+handler A        handler B
+    │                 │
+response A         response B
+    │                 │
+branch A           branch B
+```
+
+Registry 在任何 payload IO 前解析全部 address，并校验输入 contract。N 个 call lane 必须原子
+取得：root multicast 在资源不足时以一个 waiter 等待，nested multicast 立即返回
+`NestedLaneExhausted`，单次请求超过 storage 的 lane 总数则返回 `LaneBatchTooLarge`。这避免
+多个 multicast 各持有部分 lane 后互相等待。普通 `call()` / `call_payload()` 复用同一个 call
+set、batch acquire 和 payload state machine，只是 target 数量为 1。
+
 Registry 只保存 typed endpoint，不存在 payload registration、payload handler 或第二种
 endpoint kind。`call::<Method>()` 在 IO 前严格校验完整 Method descriptor；
 `call_payload()` 只按 address 解析同一个 endpoint，wire bytes 随后仍由 typed handler 的
@@ -412,9 +457,8 @@ trait Component {
 
 * 注册 RPC；
 * 初始化内存中的资源和状态；
-* 声明自己可能产生的 Event；
 * 检查名称、schema 和 visibility 冲突；
-* 建立 RPC facade、mailbox sender 等对外句柄。
+* 建立 RPC facade、EventEmitter、mailbox sender 等对外句柄。
 
 `register()` 不进入长期运行循环，也不执行网络连接、异步设备初始化等需要等待的工作。这类异步启动逻辑应当放进 `run()`。
 
@@ -429,7 +473,7 @@ EventRouter 应记录 Component 在注册阶段创建的所有 registration，�
 等待 socket
 等待外部消息
 处理 mailbox command
-emit Event
+emit typed Event
 调用 RPC
 推进内部状态
 响应 shutdown
@@ -440,9 +484,13 @@ Component 可以自然使用：
 ```rust
 timer.await;
 socket.read(...).await;
-router.call(...).await;
-router.emit(...).await;
+ctx.rpc().call::<SomeMethod>(request)?.await?;
+ctx.emitter().emit::<SomeEvent>(input).await?;
 ```
+
+`RpcClient` 和 `EventEmitter` 面向不同语义：前者调用一个明确的 RPC，后者把一个 typed
+Event 编码为 `internal.emit` 的 binary request。`EventEmitter` 内部仍复用同一个
+`RpcClient`，不建立第二套 transport。
 
 对于没有持续后台逻辑的 Component，`run()` 可以只等待 Router shutdown。这个长期 Pending future 只产生很小的运行时开销，但换来了统一、清晰的生命周期模型。
 
@@ -561,13 +609,14 @@ Workflow = JSON
 {
   "id": "gateway_to_agent",
   "match": {
-    "type": "gateway.message.received"
+    "event": "gateway.message.received"
   },
   "steps": [
     {
-      "call": "agent",
-      "mode": "stream",
-      "input": "$event.payload"
+      "call": "adapter.gateway_message_to_agent"
+    },
+    {
+      "call": "agent.run"
     }
   ]
 }
@@ -575,15 +624,28 @@ Workflow = JSON
 
 Workflow JSON 可以描述：
 
-* Event 匹配条件；
+* Event ID 匹配；
 * RPC 调用；
-* 输入映射；
 * 顺序执行；
 * 条件分支；
 * 循环；
 * 后续可能支持的并行和 join。
 
 Workflow 本身不执行任何东西，它只是数据。
+
+Workflow JSON 只表达调用流，不表达具体参数，也不提供 `$event.payload`、JSONPath 或字段
+映射。execution 的初始值是 Event 的 opaque payload；一个 RPC step 的 response 原样成为
+下一个 step 的 request。相邻类型不一致时，Workflow 必须显式调用 typed Adapter RPC：
+
+```text
+Event payload
+    ↓
+Adapter RPC: EventMessage → TargetRequest
+    ↓
+Target RPC
+```
+
+WorkflowRuntime 不执行业务数据转换。
 
 ## WorkflowRuntime
 
@@ -597,15 +659,15 @@ Workflow 本身不执行任何东西，它只是数据。
 * 创建 Workflow execution；
 * 解释执行 Workflow JSON；
 * 维护 execution context；
-* 通过 RpcRegistry 调用 RPC；
-* 返回 Workflow 的 unary 或 stream 输出。
+* 通过 RpcRegistry 的 runtime-addressed call 原样转发 opaque payload；
+* 将一个 step 的 output 作为下一个 step 的 input。
 
 结构：
 
 ```text
 WorkflowRuntime
 ├── Workflow JSON definitions
-├── Event matcher
+├── Event ID matcher
 ├── Workflow interpreter
 ├── Execution state
 └── RPC step executor
@@ -627,16 +689,20 @@ EventRouter
 
 ## WorkflowRuntime 注册到 RpcRegistry
 
-EventRouter 构造时，将 WorkflowRuntime 对外暴露的 RPC 注册到 RpcRegistry：
+EventRouter 构造时，将 WorkflowRuntime 的统一 Event 入口以及其他对外 RPC 注册到
+RpcRegistry：
 
 ```text
 WorkflowRuntime
-    │ implements workflow RPC
+    │ implements internal.emit once
+    │ optionally implements workflow control RPCs
     ▼
-RpcRegistry.register("workflow", ...)
+RpcRegistry
 ```
 
-所以其他 Component 可以通过 RPC 直接启动 Workflow：
+每一种 Event 不单独注册 endpoint，也不存在
+`register_event::<GatewayMessageReceived>()`。所有 Event 都通过唯一的 `internal.emit` 进入
+WorkflowRuntime。其他 Component 也可以通过 workflow control RPC 直接启动 Workflow：
 
 ```text
 Agent
@@ -650,15 +716,16 @@ WorkflowRuntime
 
 ## WorkflowRuntime 通过 RpcRegistry 调用其他 RPC
 
-执行 Workflow JSON 时：
+执行 Workflow JSON 时，WorkflowRuntime 只有运行时的 RPC address 和 opaque binary
+payload，因此使用 `call_payload()` 调用已经注册的 typed endpoint：
 
 ```text
 WorkflowRuntime
     ↓
-RpcRegistry.call("agent")
-RpcRegistry.call("lua")
-RpcRegistry.call("search")
-RpcRegistry.call("scheduler")
+RpcRegistry.call_payload("adapter.gateway_message_to_agent")
+RpcRegistry.call_payload("agent.run")
+RpcRegistry.call_payload("lua.execute")
+RpcRegistry.call_payload("scheduler.create")
 ```
 
 因此形成：
@@ -679,65 +746,183 @@ RpcRegistry.call("scheduler")
 
 ---
 
-# 8. Event
+# 8. Event 和 EventEmitter
 
-Event 不是传统 Pub/Sub 消息。
+Event 不是传统 Pub/Sub 消息，也不是 JSON object。每一种 Event 是一个 typed 描述，声明
+稳定的 Event ID、message 类型和 input cardinality：
 
-Event matching 没有：
+```rust
+pub trait Event {
+    const ID: &'static str;
 
-* Subscriber；
-* Binding Table；
-* Route Table。
-
-Event 的定义是：
-
-> **WorkflowRuntime 的外部输入，以及 Workflow JSON 的触发源。**
-
-Event 本身也是数据，例如：
-
-```json
-{
-  "type": "gateway.message.received",
-  "source": "telegram",
-  "payload": {
-    "conversation_id": "chat-123",
-    "text": "hello"
-  }
+    type Message: RpcMessage;
+    type Input: EventInputMode<Self::Message>;
 }
 ```
 
-调用：
+例如：
 
 ```rust
-router.emit(event).await?;
+struct GatewayMessageReceived;
+
+impl Event for GatewayMessageReceived {
+    const ID: &'static str = "gateway.message.received";
+    type Message = GatewayMessageFrame;
+    type Input = Streaming;
+}
+
+struct SchedulerTriggered;
+
+impl Event for SchedulerTriggered {
+    const ID: &'static str = "scheduler.triggered";
+    type Message = SchedulerTrigger;
+    type Input = Unary;
+}
 ```
 
-`emit()` 明确是 fire-and-forget：它只等待 EventRouter 接管 Event，不等待 matcher、Workflow execution 或任何 RPC step 完成。后续执行失败由 WorkflowRuntime 自己记录、处理或产生新的失败 Event。
+Caller 通过 typed `EventEmitter` 产生 Event：
 
-实际执行路径是：
+```rust
+emitter
+    .emit::<GatewayMessageReceived>(message_stream)
+    .await?;
 
-```text
-Event
-    ↓
-WorkflowRuntime
-    ↓
-匹配 Workflow JSON
-    ↓
-创建 Workflow execution
-    ↓
-通过 RpcRegistry 执行 RPC steps
+emitter
+    .emit::<SchedulerTriggered>(trigger)
+    .await?;
 ```
 
-因此：
+`EventEmitter` 是唯一 `internal.emit` RPC 的 caller facade。它根据 `E::ID`、
+`E::Message` 和 `E::Input` 检查 typed input，然后将 Event ID 与 message wire bytes 编码成
+`InternalEmitFrame` stream：
 
 ```text
-emit(event)
+typed Event input
+    ↓ EventEmitter
+Streaming<InternalEmitFrame>
+    ↓ RpcClient.call::<InternalEmit>()
+internal.emit
+```
+
+在这次 RPC 中，`EventEmitter` 是 caller，WorkflowRuntime 是 handler。WorkflowRuntime
+接收到的 Event 位于 `InternalEmit` 的 request/input 方向；`RpcMethod::Output` 只可能返回给
+EventEmitter，不能用来表示“交给 WorkflowRuntime 的 payload”。
+
+`InternalEmit` 的 request side 固定使用 Streaming，因为外层 frame stream 需要同时承载
+Unary Event 和 Streaming Event。inner cardinality 仍由具体 Event 类型决定：
+
+```text
+InternalEmitFrame stream
+├── header
+│   ├── Event ID
+│   ├── message wire/framing metadata
+│   └── inner Unary or Streaming
+└── opaque payload bytes
+```
+
+一个 `internal.emit` RPC call 只承载一个 Event。`InternalEmitFrame` 使用固定布局的 tagged
+frame：第一帧必须是 Header，后续帧必须是 Payload，request EOF 同时表示 Event input
+结束，不再额外发送 End frame。
+
+```text
+Header frame
+├── protocol version
+├── inner input cardinality: Unary / Streaming
+├── Event message wire size
+└── Event ID
+
+Payload frame 0..N
+├── valid byte length
+└── opaque payload chunk
+
+request EOF
+```
+
+Frame header 使用明确字节序的整数；unused payload bytes 必须清零。Event ID 是有固定上限的
+ASCII dotted identifier，具体容量和 payload chunk 容量由命名常量集中定义，并在构造
+EventRouter 时静态保证整个 `InternalEmitFrame` 能放入 RPC lane。Event ID 只出现在 Header，
+不会在每个 payload frame 中重复。
+
+EventEmitter 将连续的 `E::Message` wire bytes 分片到 Payload frame。单个 message 可以跨越
+多个 outer frame；WorkflowRuntime 根据 Header 中的 message wire size 机械恢复 inner frame
+边界，不解释 message 内容。Unary 必须最终得到恰好一个完整 message；Streaming 可以得到
+零个或多个完整 message。Header 缺失或重复、未知 protocol version、非法 Event ID、零长度
+message、非法 frame length、Unary 数量错误以及 EOF 时存在不完整 message，都通过
+`InternalEmit::Error` 返回。
+
+`InternalEmit` 的 response side 固定使用 `()`：
+
+```rust
+impl RpcMethod for InternalEmit {
+    type Request = InternalEmitFrame;
+    type Response = ();
+    type Error = EmitError;
+
+    type Input = Streaming;
+    type Output = ();
+}
+```
+
+`()` 在这里是第三种 `RpcOutputMode`，表示 RPC 成功时不产生 response frame，直接以正常
+response EOF 结束。它不是 `Unary<()>`：后者仍表示一个 unary success frame，而 `()` output
+mode 表示零个 success frame。Method 失败仍然通过现有的 `InternalEmit::Error` typed error
+通道返回；无成功输出不表示调用没有背压或接收阶段错误。
+
+`EventEmitter::emit()` 因此仍然是 async API：
+
+```rust
+emitter.emit::<SomeEvent>(input).await?;
+```
+
+这次 `await` 只等待 Event payload 完整移交给 WorkflowRuntime：Unary Event 的单个 message
+已经被接管，或者 Streaming Event 已到 EOF 且全部 frame 已被接管。它不等待 Event ID 匹配、
+Workflow execution、Adapter RPC 或任何后续 RPC step 完成。
+
+因此 `emit` 是 fire-and-forget：ownership 移交前的编码、传输、背压或接收失败可以返回给
+caller；ownership 移交后发生的 Workflow 失败不能再返回给 emitter，必须由 WorkflowRuntime
+自行记录、重试或上报。
+
+Streaming Event 不完整缓存。`internal.emit` handler 解析 Header、按 Event ID 找出匹配的
+Workflow，并把各 Workflow 第一个 step 的 address 交给 `multicast_payload()`。payload 的每个
+frame 只写一次共享 request lane，所有匹配目标直接借用同一块 frame bytes；最慢的 request
+reader 决定这块 frame 何时可复用，所以背压会沿 multicast writer、`internal.emit` handler、
+`internal.emit` request lane 原样传回 EventEmitter。每个 Workflow 的 response branch 独立，
+继续驱动各自后续 step。这里不再额外建立 Event-owned bounded pipe。
+
+这个过程完全由现有 RPC call state machine 和 EventRouter 的 cooperative poll 推进，不创建
+task，也不依赖 implicit executor。没有匹配 Workflow 时，WorkflowRuntime 接管并丢弃 payload；
+只有一个匹配时走同一套 target-count = 1 的 call-set 路径。
+
+Streaming Event 的 ownership 按 frame 移交，因此它不是原子的。若 caller 取消、transport
+失败或 EOF 时存在不完整 message，Runtime 关闭 multicast request 并取消对应 Workflow
+execution；已经完成
+的 RPC step 和外部 side effect 不回滚。`emit().await` 在这种情况下返回接收阶段错误。正常
+EOF 且所有 frame 都已被匹配目标接管后，`emit().await` 返回成功，而 Workflow 可以继续处理
+已经接收的数据和独立 response branches。
+
+Streaming Event 必须是有限流。需要“完整接收后才执行”的大 payload 应先保存到外部存储，
+再通过 Unary Event 发送对应 handle；无限连接、长期订阅和连续媒体会话应使用普通 Streaming
+RPC，Event 只负责携带启动或定位该 stream 的 handle。
+
+WorkflowRuntime 只解码 Event ID 进行匹配。它不把 payload 解码成
+`GatewayMessageFrame`、`SchedulerTrigger` 或其他业务类型，也不读取 payload 字段。必要的
+message boundary 和 cardinality 只作为 transport metadata 被保留。
+
+`internal.emit` 不向 emitter caller 暴露下游 Workflow 的业务结果。下游 response 只在
+Workflow execution 内部作为后续 RPC step 的 input 流动。
+
+实际路径是：
+
+```text
+typed Event
+    ↓ EventEmitter
+internal.emit typed RPC carrying opaque binary
+    ↓ WorkflowRuntime matches Event ID only
+opaque payload
+    ↓ call_payload(Adapter RPC)
+typed Adapter handler decodes Event message
     ↓
-WorkflowRuntime
-    ↓
-Workflow JSON
-    ↓
-RPC
+target RPC
 ```
 
 ---
@@ -768,13 +953,14 @@ Workflow 是 JSON，匹配规则也属于 Workflow JSON 数据。
 {
   "id": "gateway_to_agent",
   "match": {
-    "type": "gateway.message.received",
-    "source": "telegram"
+    "event": "gateway.message.received"
   },
   "steps": [
     {
-      "call": "agent",
-      "input": "$event.payload"
+      "call": "adapter.gateway_message_to_agent"
+    },
+    {
+      "call": "agent.run"
     }
   ]
 }
@@ -783,13 +969,13 @@ Workflow 是 JSON，匹配规则也属于 Workflow JSON 数据。
 运行时：
 
 ```text
-emit Event
+EventEmitter emits typed Event through internal.emit
     ↓
 WorkflowRuntime 查询候选 Workflow JSON
     ↓
-根据 match 字段匹配 Event
+只根据 Event ID 匹配
     ↓
-启动匹配成功的 Workflow
+将 opaque payload 原样写入第一个 Adapter RPC
 ```
 
 这样：
@@ -798,11 +984,14 @@ WorkflowRuntime 查询候选 Workflow JSON
 * Workflow 不知道 Event producer；
 * Gateway 不知道 Agent；
 * EventRouter 不需要维护独立的 Event-to-Workflow 映射表；
+* WorkflowRuntime 不理解 Event payload；
+* Workflow JSON 不构造 RPC 参数；
 * Workflow 可以动态增加、删除和修改；
 * 一个 Workflow 可以匹配多种 Event；
 * 一个 Event 也可以匹配一个或多个 Workflow。
 
-所以 Event 与 Workflow 是通过数据驱动的 matcher 解耦关联，而不是通过代码绑定。
+所以 Event 与 Workflow 只通过数据化的 Event ID matcher 解耦关联。业务 payload 的类型转换
+属于显式 Adapter RPC，而不是 matcher 或 Workflow JSON。
 
 ---
 
@@ -815,6 +1004,7 @@ EventRouter 是整个 Runtime 的组合根。
 ```text
 EventRouter
 ├── RpcRegistry
+│   └── internal.emit
 ├── WorkflowRuntime
 └── Components
 ```
@@ -824,7 +1014,8 @@ EventRouter
 * 构造 RpcRegistry；
 * 构造 WorkflowRuntime；
 * 向 WorkflowRuntime 提供 RpcRegistry 调用能力；
-* 将 WorkflowRuntime 注册到 RpcRegistry；
+* 为 WorkflowRuntime 注册唯一的 `internal.emit` Event 入口；
+* 为 Component 提供复用 `RpcClient` 的 typed EventEmitter；
 * 动态注册其他 Components；
 * 管理 Component 生命周期；
 * 驱动 Component 的 `register/run/unregister`；
@@ -838,7 +1029,8 @@ EventRouter::new()
 ├── create RpcRegistry
 ├── create WorkflowRuntime
 ├── connect WorkflowRuntime to RpcRegistry
-├── register WorkflowRuntime RPC into RpcRegistry
+├── register internal.emit and WorkflowRuntime control RPCs
+├── create EventEmitter facade
 └── accept dynamic Components
 ```
 
@@ -1110,9 +1302,9 @@ Gateway 是一个普通 Component。
 ```text
 外部消息协议
     ↓
-标准化 Event
+构造 typed GatewayMessageReceived input
     ↓
-router.emit(event)
+emitter.emit::<GatewayMessageReceived>(input)
 ```
 
 Gateway 不认识 Agent，也不硬编码：
@@ -1121,16 +1313,13 @@ Gateway 不认识 Agent，也不硬编码：
 收到消息 → 调用 Agent
 ```
 
-它只产生：
+它只产生一个 typed Event：
 
-```json
-{
-  "type": "gateway.message.received",
-  "payload": {
-    "conversation_id": "chat-123",
-    "text": "hello"
-  }
-}
+```text
+GatewayMessageReceived
+├── Event ID = gateway.message.received
+├── Message = GatewayMessageFrame
+└── Input = Unary or Streaming，由 Event 定义
 ```
 
 WorkflowRuntime 匹配对应 Workflow JSON：
@@ -1139,13 +1328,14 @@ WorkflowRuntime 匹配对应 Workflow JSON：
 {
   "id": "gateway_to_agent",
   "match": {
-    "type": "gateway.message.received"
+    "event": "gateway.message.received"
   },
   "steps": [
     {
-      "call": "agent",
-      "mode": "stream",
-      "input": "$event.payload"
+      "call": "adapter.gateway_message_to_agent"
+    },
+    {
+      "call": "agent.run"
     }
   ]
 }
@@ -1155,9 +1345,11 @@ WorkflowRuntime 匹配对应 Workflow JSON：
 
 ```text
 Gateway
-    ↓ emit Event
+    ↓ EventEmitter → internal.emit
 WorkflowRuntime
-    ↓ match Workflow JSON
+    ↓ match Event ID only
+Adapter RPC
+    ↓ typed conversion
 Agent RPC
 ```
 
@@ -1190,7 +1382,7 @@ call workflow RPC
 ```text
 到达某个时间
     ↓
-emit Event
+emitter.emit::<SchedulerTriggered>(trigger)
 ```
 
 Scheduler 不负责：
@@ -1214,15 +1406,21 @@ Gateway 消息场景：
 ```text
 Gateway
     │
-    │ emit Event
+    │ emit::<GatewayMessageReceived>()
+    ▼
+internal.emit
+    │ opaque payload
     ▼
 WorkflowRuntime
     │
-    │ match Workflow JSON
+    │ match Event ID only
     ▼
 Workflow Execution
     │
-    │ call RPC
+    │ call Adapter RPC with opaque payload
+    ▼
+Adapter
+    │ typed Event message → Agent request
     ▼
 Agent
     │
@@ -1242,7 +1440,10 @@ Scheduler
     │
     │ timer expires
     ▼
-emit Event / call workflow RPC
+emit::<SchedulerTriggered>() / call workflow control RPC
+    │
+    ▼
+internal.emit / WorkflowRuntime RPC
     │
     ▼
 WorkflowRuntime
@@ -1314,21 +1515,29 @@ V1 接受 boxed future、动态分发和 mailbox hop 的成本，以换取：
 register → run → unregister
 ```
 
-`register/unregister` 是同步装配与拆除；`run()` 返回 boxed `ComponentFuture`，代表 Component 唯一的顶层异步生命周期。Component 可以提供 RPC，也可以 emit Event；有状态 RPC 可以通过 mailbox 与 `run()` 中独占的状态交互。
+`register/unregister` 是同步装配与拆除；`run()` 返回 boxed `ComponentFuture`，代表 Component 唯一的顶层异步生命周期。Component 可以提供 RPC，也可以通过 typed EventEmitter 产生 Event；有状态 RPC 可以通过 mailbox 与 `run()` 中独占的状态交互。
 
 ## Workflow
 
-描述 Event 匹配和 RPC 执行逻辑的 JSON 数据。
+只描述 Event ID 匹配和 RPC 调用流的 JSON 数据，不描述具体参数或 payload 字段映射。
 
 Workflow 本身不是 Component，也不是 Rust handler。
 
 ## WorkflowRuntime
 
-EventRouter 内部的 Component，负责管理和解释 Workflow JSON、匹配 Event，并通过 RpcRegistry 执行其中的 RPC steps。
+EventRouter 内部的 Component，负责管理和解释 Workflow JSON、只按 Event ID 匹配，并通过 RpcRegistry 的 runtime-addressed call 原样转发 opaque payload 和执行 RPC steps。
 
 ## Event
 
-WorkflowRuntime 的外部输入。Event 不绑定 Workflow，也不是传统 Pub/Sub 消息。
+由 Event ID、typed message 和 Unary/Streaming input cardinality 定义的 WorkflowRuntime 外部输入。Caller 侧保持 typed；进入 `internal.emit` 后 payload 被视为 opaque binary。Event 不绑定 Workflow，也不是传统 Pub/Sub 消息。
+
+## EventEmitter
+
+`internal.emit` 的 typed caller facade。`emit::<E>(input)` 检查具体 Event 的 message 和 cardinality，并将 Event ID 与 opaque payload 编码到统一的 `InternalEmitFrame` stream。每一种 Event 不单独注册 RPC endpoint。
+
+## Adapter RPC
+
+Workflow 中显式的 typed 转换节点。它是第一个解释 Event payload 的位置，负责将 Event message 转换成目标 RPC Request；WorkflowRuntime 和 Workflow JSON 都不执行这种业务转换。
 
 ## EventRouter
 
@@ -1336,4 +1545,4 @@ WorkflowRuntime 的外部输入。Event 不绑定 Workflow，也不是传统 Pub
 
 最终可以浓缩成一句话：
 
-> **EventRouter 是一个由外部 Executor 驱动的组件运行时。所有 Component 通过 RpcRegistry 提供和调用 RPC，通过 emit 产生 Event；WorkflowRuntime 根据 JSON 中的数据化匹配规则选择 Workflow，并解释执行其中的 RPC 调用流程。**
+> **EventRouter 是一个由外部 Executor 驱动的组件运行时。Component 通过 typed EventEmitter 将 Event 编码进唯一的 `internal.emit` RPC；WorkflowRuntime 只按 Event ID 选择 Workflow，并将 opaque payload 原样转发给 typed Adapter RPC，再解释执行后续 RPC 调用流。**
