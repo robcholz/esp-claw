@@ -1,6 +1,6 @@
 //! Category: runtime-addressed payload RPC and full-duplex frame IO.
 
-use claw_event_router::rpc::{
+use claw_rpc::{
     RpcAddress, RpcFrame, RpcLaneStorage, RpcMethod, RpcPayloadReader, RpcPayloadWriter,
     RpcRegistry, RpcResult, RpcStream, Streaming,
 };
@@ -22,7 +22,7 @@ impl RpcMethod for TransferImage {
 }
 
 async fn transfer_image(
-    _context: claw_event_router::rpc::RpcContext,
+    _context: claw_rpc::RpcContext,
     requests: RpcStream<RpcFrame<[u8; 16]>>,
 ) -> RpcResult<RpcStream<Result<[u8; 16], [u8; 4]>>> {
     let responses = stream::unfold(requests, |mut requests| async move {

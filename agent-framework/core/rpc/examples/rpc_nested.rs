@@ -1,6 +1,6 @@
 //! Category: nested RPC calls, call context, and endpoint registration lifecycle.
 
-use claw_event_router::rpc::{
+use claw_rpc::{
     RpcContext, RpcError, RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, RpcResult, Unary,
 };
 use static_cell::ConstStaticCell;

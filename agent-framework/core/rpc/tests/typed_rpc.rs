@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
 #![allow(missing_docs)]
 
-use claw_event_router::rpc::{
+use claw_rpc::{
     RpcContext, RpcError, RpcFrame, RpcGroup, RpcLaneStorage, RpcMessage, RpcMethod, RpcRegistry,
     RpcResult, RpcStream, Streaming, Unary,
 };

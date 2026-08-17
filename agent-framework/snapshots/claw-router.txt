@@ -1,0 +1,63 @@
+pub mod claw_router
+#[non_exhaustive] pub enum claw_router::CleanupError
+pub claw_router::CleanupError::Component(claw_router::ComponentError)
+pub claw_router::CleanupError::ComponentAndRpc
+pub claw_router::CleanupError::ComponentAndRpc::component: claw_router::ComponentError
+pub claw_router::CleanupError::ComponentAndRpc::rpc: alloc::vec::Vec<claw_rpc::registry::RpcError>
+pub claw_router::CleanupError::Rpc(alloc::vec::Vec<claw_rpc::registry::RpcError>)
+#[non_exhaustive] pub enum claw_router::ComponentError
+pub claw_router::ComponentError::Lifecycle(alloc::boxed::Box<dyn core::error::Error>)
+pub claw_router::ComponentError::Rpc(claw_rpc::registry::RpcError)
+impl claw_router::ComponentError
+pub fn claw_router::ComponentError::lifecycle(error: impl core::error::Error + 'static) -> Self
+#[non_exhaustive] pub enum claw_router::LoadError
+pub claw_router::LoadError::Component(claw_router::ComponentError)
+pub claw_router::LoadError::IdentifierExhausted
+pub claw_router::LoadError::Rollback
+pub claw_router::LoadError::Rollback::cleanup: alloc::boxed::Box<claw_router::CleanupError>
+pub claw_router::LoadError::Rollback::source: claw_router::ComponentError
+pub claw_router::LoadError::RouterTerminated
+#[non_exhaustive] pub enum claw_router::RouterError
+pub claw_router::RouterError::CleanupFailed
+pub claw_router::RouterError::CleanupFailed::cause: alloc::boxed::Box<claw_router::RouterError>
+pub claw_router::RouterError::CleanupFailed::failures: alloc::vec::Vec<claw_router::ComponentCleanupFailure>
+pub claw_router::RouterError::ComponentExited
+pub claw_router::RouterError::ComponentExited::id: claw_router::ComponentId
+pub claw_router::RouterError::ComponentFailed
+pub claw_router::RouterError::ComponentFailed::id: claw_router::ComponentId
+pub claw_router::RouterError::ComponentFailed::source: claw_router::ComponentError
+pub claw_router::RouterError::PolledAfterTermination
+#[non_exhaustive] pub enum claw_router::UnloadError
+pub claw_router::UnloadError::Cleanup(claw_router::CleanupError)
+pub claw_router::UnloadError::NotFound(claw_router::ComponentId)
+#[non_exhaustive] pub struct claw_router::ComponentCleanupFailure
+pub claw_router::ComponentCleanupFailure::error: claw_router::CleanupError
+pub claw_router::ComponentCleanupFailure::id: claw_router::ComponentId
+pub struct claw_router::ComponentId(_)
+impl claw_router::ComponentId
+pub const fn claw_router::ComponentId::value(self) -> u64
+impl core::fmt::Display for claw_router::ComponentId
+pub fn claw_router::ComponentId::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_router::RegisterContext<'a, const M: usize>
+impl<'a, const M: usize> claw_router::RegisterContext<'a, M>
+pub fn claw_router::RegisterContext<'a, M>::register_rpc<Method, H>(&mut self, handler: H) -> claw_router::ComponentResult<()> where Method: claw_rpc::typed::RpcMethod, H: claw_rpc::typed::RpcHandler<Method> + 'static
+pub struct claw_router::Router<const N: usize, const M: usize, const Q: usize>
+impl<const N: usize, const M: usize, const Q: usize> claw_router::Router<N, M, Q>
+pub fn claw_router::Router<N, M, Q>::load(&mut self, component: alloc::boxed::Box<dyn claw_router::Component<M>>) -> core::result::Result<claw_router::ComponentId, claw_router::LoadError>
+pub fn claw_router::Router<N, M, Q>::new(lanes: &'static claw_rpc::lane::RpcLaneStorage<N, M, Q>) -> Self
+pub fn claw_router::Router<N, M, Q>::unload(&mut self, id: claw_router::ComponentId) -> core::result::Result<(), claw_router::UnloadError>
+impl<const N: usize, const M: usize, const Q: usize> core::future::future::Future for claw_router::Router<N, M, Q>
+pub type claw_router::Router<N, M, Q>::Output = core::result::Result<(), claw_router::RouterError>
+pub fn claw_router::Router<N, M, Q>::poll(self: core::pin::Pin<&mut Self>, context: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>
+impl<const N: usize, const M: usize, const Q: usize> core::ops::drop::Drop for claw_router::Router<N, M, Q>
+pub fn claw_router::Router<N, M, Q>::drop(&mut self)
+pub struct claw_router::RunContext<const M: usize>
+impl<const M: usize> claw_router::RunContext<M>
+pub fn claw_router::RunContext<M>::rpc(&self) -> &claw_rpc::registry::RpcClient
+pub struct claw_router::UnregisterContext<'a>
+pub trait claw_router::Component<const M: usize>
+pub fn claw_router::Component::register(&mut self, context: &mut claw_router::RegisterContext<'_, M>) -> claw_router::ComponentResult<()>
+pub fn claw_router::Component::run<'a>(&'a mut self, context: claw_router::RunContext<M>) -> claw_router::ComponentFuture<'a>
+pub fn claw_router::Component::unregister(&mut self, context: &mut claw_router::UnregisterContext<'_>) -> claw_router::ComponentResult<()>
+pub type claw_router::ComponentFuture<'a> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = claw_router::ComponentResult<()>> + 'a)>>
+pub type claw_router::ComponentResult<T> = core::result::Result<T, claw_router::ComponentError>

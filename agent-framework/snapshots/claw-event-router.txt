@@ -1,244 +1,27 @@
 pub mod claw_event_router
-pub mod claw_event_router::component
-#[non_exhaustive] pub enum claw_event_router::component::ComponentError
-pub claw_event_router::component::ComponentError::Lifecycle(alloc::boxed::Box<dyn core::error::Error>)
-pub claw_event_router::component::ComponentError::Rpc(claw_event_router::rpc::RpcError)
-impl claw_event_router::component::ComponentError
-pub fn claw_event_router::component::ComponentError::lifecycle(impl core::error::Error + 'static) -> Self
-pub struct claw_event_router::component::RegisterContext<'a, const M: usize>
-impl<'a, const M: usize> claw_event_router::component::RegisterContext<'a, M>
-pub fn claw_event_router::component::RegisterContext<'a, M>::register_rpc<Method, H>(&mut self, H) -> claw_event_router::component::ComponentResult<()> where Method: claw_event_router::rpc::RpcMethod, H: claw_event_router::rpc::RpcHandler<Method> + 'static
-pub struct claw_event_router::component::RunContext
-impl claw_event_router::component::RunContext
-pub fn claw_event_router::component::RunContext::rpc(&self) -> &claw_event_router::rpc::RpcClient
-pub struct claw_event_router::component::UnregisterContext<'a>
-pub trait claw_event_router::component::Component<const M: usize>
-pub fn claw_event_router::component::Component::register(&mut self, &mut claw_event_router::component::RegisterContext<'_, M>) -> claw_event_router::component::ComponentResult<()>
-pub fn claw_event_router::component::Component::run<'a>(&'a mut self, claw_event_router::component::RunContext) -> claw_event_router::component::ComponentFuture<'a>
-pub fn claw_event_router::component::Component::unregister(&mut self, &mut claw_event_router::component::UnregisterContext<'_>) -> claw_event_router::component::ComponentResult<()>
-pub type claw_event_router::component::ComponentFuture<'a> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = claw_event_router::component::ComponentResult<()>> + 'a)>>
-pub type claw_event_router::component::ComponentResult<T> = core::result::Result<T, claw_event_router::component::ComponentError>
-pub mod claw_event_router::event_router
-#[non_exhaustive] pub enum claw_event_router::event_router::CleanupError
-pub claw_event_router::event_router::CleanupError::Component(claw_event_router::component::ComponentError)
-pub claw_event_router::event_router::CleanupError::ComponentAndRpc
-pub claw_event_router::event_router::CleanupError::ComponentAndRpc::component: claw_event_router::component::ComponentError
-pub claw_event_router::event_router::CleanupError::ComponentAndRpc::rpc: alloc::vec::Vec<claw_event_router::rpc::RpcError>
-pub claw_event_router::event_router::CleanupError::Rpc(alloc::vec::Vec<claw_event_router::rpc::RpcError>)
-#[non_exhaustive] pub enum claw_event_router::event_router::EventRouterError
-pub claw_event_router::event_router::EventRouterError::CleanupFailed
-pub claw_event_router::event_router::EventRouterError::CleanupFailed::cause: alloc::boxed::Box<claw_event_router::event_router::EventRouterError>
-pub claw_event_router::event_router::EventRouterError::CleanupFailed::failures: alloc::vec::Vec<claw_event_router::event_router::ComponentCleanupFailure>
-pub claw_event_router::event_router::EventRouterError::ComponentExited
-pub claw_event_router::event_router::EventRouterError::ComponentExited::id: claw_event_router::event_router::ComponentId
-pub claw_event_router::event_router::EventRouterError::ComponentFailed
-pub claw_event_router::event_router::EventRouterError::ComponentFailed::id: claw_event_router::event_router::ComponentId
-pub claw_event_router::event_router::EventRouterError::ComponentFailed::source: claw_event_router::component::ComponentError
-pub claw_event_router::event_router::EventRouterError::PolledAfterTermination
-#[non_exhaustive] pub enum claw_event_router::event_router::LoadError
-pub claw_event_router::event_router::LoadError::Component(claw_event_router::component::ComponentError)
-pub claw_event_router::event_router::LoadError::IdentifierExhausted
-pub claw_event_router::event_router::LoadError::Rollback
-pub claw_event_router::event_router::LoadError::Rollback::cleanup: alloc::boxed::Box<claw_event_router::event_router::CleanupError>
-pub claw_event_router::event_router::LoadError::Rollback::source: claw_event_router::component::ComponentError
-pub claw_event_router::event_router::LoadError::RouterTerminated
-#[non_exhaustive] pub enum claw_event_router::event_router::UnloadError
-pub claw_event_router::event_router::UnloadError::Cleanup(claw_event_router::event_router::CleanupError)
-pub claw_event_router::event_router::UnloadError::NotFound(claw_event_router::event_router::ComponentId)
-#[non_exhaustive] pub struct claw_event_router::event_router::ComponentCleanupFailure
-pub claw_event_router::event_router::ComponentCleanupFailure::error: claw_event_router::event_router::CleanupError
-pub claw_event_router::event_router::ComponentCleanupFailure::id: claw_event_router::event_router::ComponentId
-pub struct claw_event_router::event_router::ComponentId(_)
-impl claw_event_router::event_router::ComponentId
-pub const fn claw_event_router::event_router::ComponentId::value(self) -> u64
-impl core::fmt::Display for claw_event_router::event_router::ComponentId
-pub fn claw_event_router::event_router::ComponentId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct claw_event_router::event_router::EventRouter<const N: usize, const M: usize, const Q: usize>
-impl<const N: usize, const M: usize, const Q: usize> claw_event_router::event_router::EventRouter<N, M, Q>
-pub fn claw_event_router::event_router::EventRouter<N, M, Q>::load(&mut self, alloc::boxed::Box<dyn claw_event_router::component::Component<M>>) -> core::result::Result<claw_event_router::event_router::ComponentId, claw_event_router::event_router::LoadError>
-pub fn claw_event_router::event_router::EventRouter<N, M, Q>::new(&'static claw_event_router::rpc::RpcLaneStorage<N, M, Q>) -> Self
-pub fn claw_event_router::event_router::EventRouter<N, M, Q>::unload(&mut self, claw_event_router::event_router::ComponentId) -> core::result::Result<(), claw_event_router::event_router::UnloadError>
-impl<const N: usize, const M: usize, const Q: usize> core::future::future::Future for claw_event_router::event_router::EventRouter<N, M, Q>
-pub type claw_event_router::event_router::EventRouter<N, M, Q>::Output = core::result::Result<(), claw_event_router::event_router::EventRouterError>
-pub fn claw_event_router::event_router::EventRouter<N, M, Q>::poll(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>
-impl<const N: usize, const M: usize, const Q: usize> core::ops::drop::Drop for claw_event_router::event_router::EventRouter<N, M, Q>
-pub fn claw_event_router::event_router::EventRouter<N, M, Q>::drop(&mut self)
-pub mod claw_event_router::rpc
-#[non_exhaustive] pub enum claw_event_router::rpc::RpcAddressError
-pub claw_event_router::rpc::RpcAddressError::InvalidFormat(alloc::boxed::Box<str>)
-#[non_exhaustive] pub enum claw_event_router::rpc::RpcError
-pub claw_event_router::rpc::RpcError::Address(claw_event_router::rpc::RpcAddressError)
-pub claw_event_router::rpc::RpcError::AlreadyRegistered(claw_event_router::rpc::RpcAddress)
-pub claw_event_router::rpc::RpcError::CompletedCallPolled
-pub claw_event_router::rpc::RpcError::DirectSelfCall(claw_event_router::rpc::RpcAddress)
-pub claw_event_router::rpc::RpcError::EndpointRevoked(claw_event_router::rpc::RpcAddress)
-pub claw_event_router::rpc::RpcError::FrameReaderClosed
-pub claw_event_router::rpc::RpcError::FrameTooLarge
-pub claw_event_router::rpc::RpcError::FrameTooLarge::capacity: usize
-pub claw_event_router::rpc::RpcError::FrameTooLarge::size: usize
-pub claw_event_router::rpc::RpcError::FrameWriterClosed
-pub claw_event_router::rpc::RpcError::IdentifierExhausted
-pub claw_event_router::rpc::RpcError::InvalidFrameState
-pub claw_event_router::rpc::RpcError::InvalidLaneState
-pub claw_event_router::rpc::RpcError::InvalidMessageFrame
-pub claw_event_router::rpc::RpcError::InvalidMessageFrame::message_type: &'static str
-pub claw_event_router::rpc::RpcError::LaneWaiterCapacityExceeded
-pub claw_event_router::rpc::RpcError::LaneWaiterCapacityExceeded::limit: usize
-pub claw_event_router::rpc::RpcError::MissingUnaryFrame
-pub claw_event_router::rpc::RpcError::NestedLaneExhausted
-pub claw_event_router::rpc::RpcError::NestedLaneExhausted::limit: usize
-pub claw_event_router::rpc::RpcError::NotFound(claw_event_router::rpc::RpcAddress)
-pub claw_event_router::rpc::RpcError::PayloadWriteZero
-pub claw_event_router::rpc::RpcError::RegistryDropped
-pub claw_event_router::rpc::RpcError::SignatureMismatch
-pub claw_event_router::rpc::RpcError::SignatureMismatch::address: claw_event_router::rpc::RpcAddress
-pub claw_event_router::rpc::RpcError::SignatureMismatch::expected: &'static str
-pub claw_event_router::rpc::RpcError::SignatureMismatch::registered: &'static str
-pub claw_event_router::rpc::RpcError::StaleRegistration(claw_event_router::rpc::RpcAddress)
-#[non_exhaustive] pub enum claw_event_router::rpc::RpcGroupError
-pub claw_event_router::rpc::RpcGroupError::InvalidFormat(alloc::boxed::Box<str>)
-pub struct claw_event_router::rpc::RpcAddress(_)
-impl core::convert::AsRef<str> for claw_event_router::rpc::RpcAddress
-pub fn claw_event_router::rpc::RpcAddress::as_ref(&self) -> &str
-impl core::convert::TryFrom<&str> for claw_event_router::rpc::RpcAddress
-pub type claw_event_router::rpc::RpcAddress::Error = claw_event_router::rpc::RpcAddressError
-pub fn claw_event_router::rpc::RpcAddress::try_from(&str) -> core::result::Result<Self, Self::Error>
-impl core::fmt::Display for claw_event_router::rpc::RpcAddress
-pub fn claw_event_router::rpc::RpcAddress::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct claw_event_router::rpc::RpcCallId
-impl claw_event_router::rpc::RpcCallId
-pub fn claw_event_router::rpc::RpcCallId::value(&self) -> u64
-pub struct claw_event_router::rpc::RpcClient
-impl claw_event_router::rpc::RpcClient
-pub fn claw_event_router::rpc::RpcClient::call<M>(&self, <<M as claw_event_router::rpc::RpcMethod>::Input as claw_event_router::rpc::RpcInputMode<<M as claw_event_router::rpc::RpcMethod>::Request>>::ClientInput) -> claw_event_router::rpc::RpcResult<<<M as claw_event_router::rpc::RpcMethod>::Output as claw_event_router::rpc::RpcOutputMode<<M as claw_event_router::rpc::RpcMethod>::Response, <M as claw_event_router::rpc::RpcMethod>::Error>>::ClientCall> where M: claw_event_router::rpc::RpcMethod
-pub fn claw_event_router::rpc::RpcClient::call_payload(&self, &claw_event_router::rpc::RpcAddress) -> claw_event_router::rpc::RpcResult<(claw_event_router::rpc::RpcPayloadWriter, claw_event_router::rpc::RpcPayloadReader)>
-pub struct claw_event_router::rpc::RpcContext
-impl claw_event_router::rpc::RpcContext
-pub fn claw_event_router::rpc::RpcContext::call_id(&self) -> claw_event_router::rpc::RpcCallId
-pub fn claw_event_router::rpc::RpcContext::caller_endpoint_id(&self) -> core::option::Option<claw_event_router::rpc::RpcEndpointId>
-pub fn claw_event_router::rpc::RpcContext::endpoint_id(&self) -> claw_event_router::rpc::RpcEndpointId
-pub fn claw_event_router::rpc::RpcContext::parent_call_id(&self) -> core::option::Option<claw_event_router::rpc::RpcCallId>
-pub fn claw_event_router::rpc::RpcContext::root_call_id(&self) -> claw_event_router::rpc::RpcCallId
-impl claw_event_router::rpc::RpcContext
-pub fn claw_event_router::rpc::RpcContext::client(&self) -> &claw_event_router::rpc::RpcClient
-pub struct claw_event_router::rpc::RpcEndpointId
-impl claw_event_router::rpc::RpcEndpointId
-pub fn claw_event_router::rpc::RpcEndpointId::value(&self) -> u64
-pub struct claw_event_router::rpc::RpcFrame<T>
-impl<T> claw_event_router::rpc::RpcFrame<T> where T: claw_event_router::rpc::RpcMessage
-pub fn claw_event_router::rpc::RpcFrame<T>::view(&self) -> claw_event_router::rpc::RpcResult<&T>
-impl<T> core::fmt::Debug for claw_event_router::rpc::RpcFrame<T> where T: claw_event_router::rpc::RpcMessage + core::fmt::Debug
-pub fn claw_event_router::rpc::RpcFrame<T>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct claw_event_router::rpc::RpcGroup(_)
-impl core::convert::AsRef<str> for claw_event_router::rpc::RpcGroup
-pub fn claw_event_router::rpc::RpcGroup::as_ref(&self) -> &str
-impl core::convert::TryFrom<&str> for claw_event_router::rpc::RpcGroup
-pub type claw_event_router::rpc::RpcGroup::Error = claw_event_router::rpc::RpcGroupError
-pub fn claw_event_router::rpc::RpcGroup::try_from(&str) -> core::result::Result<Self, Self::Error>
-impl core::fmt::Display for claw_event_router::rpc::RpcGroup
-pub fn claw_event_router::rpc::RpcGroup::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct claw_event_router::rpc::RpcLaneStorage<const N: usize, const M: usize, const Q: usize>
-impl<const N: usize, const M: usize, const Q: usize> claw_event_router::rpc::RpcLaneStorage<N, M, Q>
-pub const fn claw_event_router::rpc::RpcLaneStorage<N, M, Q>::new() -> Self
-impl<const N: usize, const M: usize, const Q: usize> core::default::Default for claw_event_router::rpc::RpcLaneStorage<N, M, Q>
-pub fn claw_event_router::rpc::RpcLaneStorage<N, M, Q>::default() -> Self
-pub struct claw_event_router::rpc::RpcPayloadFrame
-impl core::convert::AsRef<[u8]> for claw_event_router::rpc::RpcPayloadFrame
-pub fn claw_event_router::rpc::RpcPayloadFrame::as_ref(&self) -> &[u8]
-impl core::fmt::Debug for claw_event_router::rpc::RpcPayloadFrame
-pub fn claw_event_router::rpc::RpcPayloadFrame::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct claw_event_router::rpc::RpcPayloadReader
-impl claw_event_router::rpc::RpcPayloadReader
-pub async fn claw_event_router::rpc::RpcPayloadReader::read(&mut self) -> claw_event_router::rpc::RpcResult<core::option::Option<core::result::Result<claw_event_router::rpc::RpcPayloadFrame, claw_event_router::rpc::RpcPayloadFrame>>>
-impl core::fmt::Debug for claw_event_router::rpc::RpcPayloadReader
-pub fn claw_event_router::rpc::RpcPayloadReader::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::ops::drop::Drop for claw_event_router::rpc::RpcPayloadReader
-pub fn claw_event_router::rpc::RpcPayloadReader::drop(&mut self)
-pub struct claw_event_router::rpc::RpcPayloadWriteFrame<'a>
-impl claw_event_router::rpc::RpcPayloadWriteFrame<'_>
-pub fn claw_event_router::rpc::RpcPayloadWriteFrame<'_>::commit(self, usize) -> claw_event_router::rpc::RpcResult<()>
-impl core::convert::AsMut<[u8]> for claw_event_router::rpc::RpcPayloadWriteFrame<'_>
-pub fn claw_event_router::rpc::RpcPayloadWriteFrame<'_>::as_mut(&mut self) -> &mut [u8]
-impl core::fmt::Debug for claw_event_router::rpc::RpcPayloadWriteFrame<'_>
-pub fn claw_event_router::rpc::RpcPayloadWriteFrame<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-pub struct claw_event_router::rpc::RpcPayloadWriter
-impl claw_event_router::rpc::RpcPayloadWriter
-pub async fn claw_event_router::rpc::RpcPayloadWriter::close(&mut self) -> claw_event_router::rpc::RpcResult<()>
-pub async fn claw_event_router::rpc::RpcPayloadWriter::reserve(&mut self) -> claw_event_router::rpc::RpcResult<claw_event_router::rpc::RpcPayloadWriteFrame<'_>>
-pub async fn claw_event_router::rpc::RpcPayloadWriter::write(&mut self, &[u8]) -> claw_event_router::rpc::RpcResult<usize>
-pub async fn claw_event_router::rpc::RpcPayloadWriter::write_all(&mut self, &[u8]) -> claw_event_router::rpc::RpcResult<()>
-impl core::fmt::Debug for claw_event_router::rpc::RpcPayloadWriter
-pub fn claw_event_router::rpc::RpcPayloadWriter::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::ops::drop::Drop for claw_event_router::rpc::RpcPayloadWriter
-pub fn claw_event_router::rpc::RpcPayloadWriter::drop(&mut self)
-pub struct claw_event_router::rpc::RpcRegistration
-pub struct claw_event_router::rpc::RpcRegistry<const N: usize, const M: usize, const Q: usize>
-impl<const N: usize, const M: usize, const Q: usize> claw_event_router::rpc::RpcRegistry<N, M, Q>
-pub fn claw_event_router::rpc::RpcRegistry<N, M, Q>::client(&self) -> claw_event_router::rpc::RpcClient
-pub fn claw_event_router::rpc::RpcRegistry<N, M, Q>::groups(&self) -> alloc::vec::Vec<claw_event_router::rpc::RpcGroup>
-pub fn claw_event_router::rpc::RpcRegistry<N, M, Q>::new(&'static claw_event_router::rpc::RpcLaneStorage<N, M, Q>) -> Self
-pub fn claw_event_router::rpc::RpcRegistry<N, M, Q>::register<Method, H>(&self, H) -> claw_event_router::rpc::RpcResult<claw_event_router::rpc::RpcRegistration> where Method: claw_event_router::rpc::RpcMethod, H: claw_event_router::rpc::RpcHandler<Method> + 'static
-pub fn claw_event_router::rpc::RpcRegistry<N, M, Q>::rpcs(&self, &claw_event_router::rpc::RpcGroup) -> alloc::vec::Vec<claw_event_router::rpc::RpcAddress>
-pub fn claw_event_router::rpc::RpcRegistry<N, M, Q>::unregister(&self, &claw_event_router::rpc::RpcRegistration) -> claw_event_router::rpc::RpcResult<()>
-pub struct claw_event_router::rpc::RpcStream<T>
-impl<T> claw_event_router::rpc::RpcStream<T>
-pub fn claw_event_router::rpc::RpcStream<T>::new<S>(S) -> Self where S: futures_core::stream::Stream<Item = claw_event_router::rpc::RpcResult<T>> + 'static
-pub async fn claw_event_router::rpc::RpcStream<T>::next(&mut self) -> core::option::Option<claw_event_router::rpc::RpcResult<T>>
-impl<T> core::marker::Unpin for claw_event_router::rpc::RpcStream<T>
-impl<T> futures_core::stream::Stream for claw_event_router::rpc::RpcStream<T>
-pub type claw_event_router::rpc::RpcStream<T>::Item = core::result::Result<T, claw_event_router::rpc::RpcError>
-pub fn claw_event_router::rpc::RpcStream<T>::poll_next(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::option::Option<Self::Item>>
-pub struct claw_event_router::rpc::RpcUnaryCall<T, E>
-impl<T, E> core::future::future::Future for claw_event_router::rpc::RpcUnaryCall<T, E> where T: claw_event_router::rpc::RpcMessage, E: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::RpcUnaryCall<T, E>::Output = core::result::Result<core::result::Result<claw_event_router::rpc::RpcFrame<T>, claw_event_router::rpc::RpcFrame<E>>, claw_event_router::rpc::RpcError>
-pub fn claw_event_router::rpc::RpcUnaryCall<T, E>::poll(core::pin::Pin<&mut Self>, &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>
-impl<T, E> core::marker::Unpin for claw_event_router::rpc::RpcUnaryCall<T, E>
-pub struct claw_event_router::rpc::Streaming
-impl<T, E> claw_event_router::rpc::RpcOutputMode<T, E> for claw_event_router::rpc::Streaming where T: claw_event_router::rpc::RpcMessage, E: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Streaming::ClientCall = claw_event_router::rpc::RpcStream<core::result::Result<claw_event_router::rpc::RpcFrame<T>, claw_event_router::rpc::RpcFrame<E>>>
-pub type claw_event_router::rpc::Streaming::HandlerOutput = claw_event_router::rpc::RpcStream<core::result::Result<T, E>>
-impl<T> claw_event_router::rpc::RpcInputMode<T> for claw_event_router::rpc::Streaming where T: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Streaming::ClientInput = claw_event_router::rpc::RpcStream<T>
-pub type claw_event_router::rpc::Streaming::HandlerInput = claw_event_router::rpc::RpcStream<claw_event_router::rpc::RpcFrame<T>>
-pub struct claw_event_router::rpc::Unary
-impl<T, E> claw_event_router::rpc::RpcOutputMode<T, E> for claw_event_router::rpc::Unary where T: claw_event_router::rpc::RpcMessage, E: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Unary::ClientCall = claw_event_router::rpc::RpcUnaryCall<T, E>
-pub type claw_event_router::rpc::Unary::HandlerOutput = core::result::Result<T, E>
-impl<T> claw_event_router::rpc::RpcInputMode<T> for claw_event_router::rpc::Unary where T: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Unary::ClientInput = T
-pub type claw_event_router::rpc::Unary::HandlerInput = claw_event_router::rpc::RpcFrame<T>
-pub trait claw_event_router::rpc::RpcHandler<M> where M: claw_event_router::rpc::RpcMethod
-pub fn claw_event_router::rpc::RpcHandler::call<'a>(&'a self, claw_event_router::rpc::RpcContext, claw_event_router::rpc::RpcHandlerInput<M>) -> claw_event_router::rpc::RpcHandlerFuture<'a, claw_event_router::rpc::RpcHandlerOutput<M>>
-impl<M, H, Fut> claw_event_router::rpc::RpcHandler<M> for H where M: claw_event_router::rpc::RpcMethod, H: core::ops::function::Fn(claw_event_router::rpc::RpcContext, claw_event_router::rpc::RpcHandlerInput<M>) -> Fut, Fut: core::future::future::Future<Output = claw_event_router::rpc::RpcResult<claw_event_router::rpc::RpcHandlerOutput<M>>> + 'static
-pub fn H::call<'a>(&'a self, claw_event_router::rpc::RpcContext, claw_event_router::rpc::RpcHandlerInput<M>) -> claw_event_router::rpc::RpcHandlerFuture<'a, claw_event_router::rpc::RpcHandlerOutput<M>>
-pub trait claw_event_router::rpc::RpcInputMode<T> where T: claw_event_router::rpc::RpcMessage: claw_event_router::rpc::typed::private::Sealed + claw_event_router::rpc::typed::private::InputMode<T, Self::ClientInput, Self::HandlerInput>
-pub type claw_event_router::rpc::RpcInputMode::ClientInput
-pub type claw_event_router::rpc::RpcInputMode::HandlerInput
-impl<T> claw_event_router::rpc::RpcInputMode<T> for claw_event_router::rpc::Streaming where T: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Streaming::ClientInput = claw_event_router::rpc::RpcStream<T>
-pub type claw_event_router::rpc::Streaming::HandlerInput = claw_event_router::rpc::RpcStream<claw_event_router::rpc::RpcFrame<T>>
-impl<T> claw_event_router::rpc::RpcInputMode<T> for claw_event_router::rpc::Unary where T: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Unary::ClientInput = T
-pub type claw_event_router::rpc::Unary::HandlerInput = claw_event_router::rpc::RpcFrame<T>
-pub trait claw_event_router::rpc::RpcMessage: zerocopy::TryFromBytes + zerocopy::IntoBytes + zerocopy::KnownLayout + zerocopy::Immutable + 'static
-impl<T> claw_event_router::rpc::RpcMessage for T where T: zerocopy::TryFromBytes + zerocopy::IntoBytes + zerocopy::KnownLayout + zerocopy::Immutable + 'static
-pub trait claw_event_router::rpc::RpcMethod: 'static
-pub type claw_event_router::rpc::RpcMethod::Error: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::RpcMethod::Input: claw_event_router::rpc::RpcInputMode<Self::Request>
-pub type claw_event_router::rpc::RpcMethod::Output: claw_event_router::rpc::RpcOutputMode<Self::Response, Self::Error>
-pub type claw_event_router::rpc::RpcMethod::Request: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::RpcMethod::Response: claw_event_router::rpc::RpcMessage
-pub const claw_event_router::rpc::RpcMethod::ADDRESS: &'static str
-pub trait claw_event_router::rpc::RpcOutputMode<T, E> where T: claw_event_router::rpc::RpcMessage, E: claw_event_router::rpc::RpcMessage: claw_event_router::rpc::typed::private::Sealed + claw_event_router::rpc::typed::private::OutputMode<T, E, Self::HandlerOutput, Self::ClientCall>
-pub type claw_event_router::rpc::RpcOutputMode::ClientCall
-pub type claw_event_router::rpc::RpcOutputMode::HandlerOutput
-impl<T, E> claw_event_router::rpc::RpcOutputMode<T, E> for claw_event_router::rpc::Streaming where T: claw_event_router::rpc::RpcMessage, E: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Streaming::ClientCall = claw_event_router::rpc::RpcStream<core::result::Result<claw_event_router::rpc::RpcFrame<T>, claw_event_router::rpc::RpcFrame<E>>>
-pub type claw_event_router::rpc::Streaming::HandlerOutput = claw_event_router::rpc::RpcStream<core::result::Result<T, E>>
-impl<T, E> claw_event_router::rpc::RpcOutputMode<T, E> for claw_event_router::rpc::Unary where T: claw_event_router::rpc::RpcMessage, E: claw_event_router::rpc::RpcMessage
-pub type claw_event_router::rpc::Unary::ClientCall = claw_event_router::rpc::RpcUnaryCall<T, E>
-pub type claw_event_router::rpc::Unary::HandlerOutput = core::result::Result<T, E>
-pub type claw_event_router::rpc::RpcHandlerFuture<'a, T> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = claw_event_router::rpc::RpcResult<T>> + 'a)>>
-pub type claw_event_router::rpc::RpcHandlerInput<M> = <<M as claw_event_router::rpc::RpcMethod>::Input as claw_event_router::rpc::RpcInputMode<<M as claw_event_router::rpc::RpcMethod>::Request>>::HandlerInput
-pub type claw_event_router::rpc::RpcHandlerOutput<M> = <<M as claw_event_router::rpc::RpcMethod>::Output as claw_event_router::rpc::RpcOutputMode<<M as claw_event_router::rpc::RpcMethod>::Response, <M as claw_event_router::rpc::RpcMethod>::Error>>::HandlerOutput
-pub type claw_event_router::rpc::RpcResult<T> = core::result::Result<T, claw_event_router::rpc::RpcError>
+pub use claw_event_router::CleanupError
+pub use claw_event_router::Component
+pub use claw_event_router::ComponentCleanupFailure
+pub use claw_event_router::ComponentError
+pub use claw_event_router::ComponentFuture
+pub use claw_event_router::ComponentId
+pub use claw_event_router::ComponentResult
+pub use claw_event_router::LoadError
+pub use claw_event_router::RegisterContext
+pub use claw_event_router::Router
+pub use claw_event_router::RouterError
+pub use claw_event_router::RunContext
+pub use claw_event_router::UnloadError
+pub use claw_event_router::UnregisterContext
+pub use claw_event_router::WorkflowDefinition
+pub use claw_event_router::WorkflowInfo
+pub struct claw_event_router::EventRouter<const N: usize, const M: usize, const Q: usize>
+impl<const N: usize, const M: usize, const Q: usize> claw_event_router::EventRouter<N, M, Q>
+pub fn claw_event_router::EventRouter<N, M, Q>::load(&mut self, component: alloc::boxed::Box<dyn claw_router::component::Component<M>>) -> core::result::Result<claw_router::router::ComponentId, claw_router::router::LoadError>
+pub fn claw_event_router::EventRouter<N, M, Q>::new(lanes: &'static claw_rpc::lane::RpcLaneStorage<N, M, Q>) -> core::result::Result<Self, claw_router::router::LoadError>
+pub fn claw_event_router::EventRouter<N, M, Q>::unload(&mut self, id: claw_router::router::ComponentId) -> core::result::Result<(), claw_router::router::UnloadError>
+pub fn claw_event_router::EventRouter<N, M, Q>::workflow_definitions(&self) -> alloc::vec::Vec<claw_workflow::definition::WorkflowDefinition>
+pub fn claw_event_router::EventRouter<N, M, Q>::workflow_info(&self) -> claw_workflow::runtime::WorkflowInfo
+impl<const N: usize, const M: usize, const Q: usize> core::future::future::Future for claw_event_router::EventRouter<N, M, Q>
+pub type claw_event_router::EventRouter<N, M, Q>::Output = core::result::Result<(), claw_router::router::RouterError>
+pub fn claw_event_router::EventRouter<N, M, Q>::poll(self: core::pin::Pin<&mut Self>, context: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>

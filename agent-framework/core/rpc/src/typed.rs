@@ -393,7 +393,7 @@ pub trait RpcInputMode<T>:
 where
     T: RpcMessage,
 {
-    /// Value accepted by [`RpcClient::call`](crate::rpc::RpcClient::call).
+    /// Value accepted by [`RpcClient::call`](crate::RpcClient::call).
     type ClientInput;
 
     /// Value delivered to [`RpcHandler`].
@@ -412,7 +412,7 @@ where
     /// Typed `Result<Response, Error>` value or stream returned by a handler.
     type HandlerOutput;
 
-    /// Self-driving call returned by [`RpcClient::call`](crate::rpc::RpcClient::call).
+    /// Self-driving call returned by [`RpcClient::call`](crate::RpcClient::call).
     type ClientCall;
 }
 
@@ -630,7 +630,7 @@ where
     }
 }
 
-/// Self-driving unary typed RPC returned by [`RpcClient::call`](crate::rpc::RpcClient::call).
+/// Self-driving unary typed RPC returned by [`RpcClient::call`](crate::RpcClient::call).
 ///
 /// Polling this future concurrently advances request encoding, handler work,
 /// and response decoding. Its outer [`RpcResult`] reports transport/runtime

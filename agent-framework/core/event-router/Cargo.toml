@@ -3,20 +3,17 @@ name = "claw-event-router"
 authors = ["Finn(Ziheng) Sheng <zsheng2@ncsu.edu>", "Finn(Ziheng) Sheng <robcholz00@gmail.com>"]
 version = "0.1.0"
 edition = "2021"
-description = "RPC registry and event routing runtime for ESP-Claw"
+description = "Component and Workflow composition for ESP-Claw Event Router"
 
 [lib]
 crate-type = ["rlib"]
 
 [dependencies]
-futures-core = { version = "0.3", default-features = false }
-getset = "0.1.7"
-thiserror = "2"
-zerocopy = { version = "0.8", features = ["derive"] }
+claw-router = { path = "../router" }
+claw-rpc = { path = "../rpc" }
+claw-workflow = { path = "../workflow" }
 
 [dev-dependencies]
-futures-lite = "2"
-futures-util = { version = "0.3", default-features = false, features = ["async-await", "async-await-macro"] }
 static_cell = "2.1.1"
 tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
 

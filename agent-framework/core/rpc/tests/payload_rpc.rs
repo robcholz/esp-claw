@@ -4,7 +4,7 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use claw_event_router::rpc::{
+use claw_rpc::{
     RpcAddress, RpcContext, RpcError, RpcFrame, RpcLaneStorage, RpcMethod, RpcPayloadReader,
     RpcPayloadWriter, RpcRegistry, RpcResult, RpcStream, Streaming, Unary,
 };

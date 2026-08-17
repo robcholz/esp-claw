@@ -3,7 +3,7 @@
 use alloc::rc::Rc;
 use core::cell::Cell;
 
-use claw_event_router::rpc::{
+use claw_rpc::{
     RpcAddress, RpcContext, RpcFrame, RpcLaneStorage, RpcMethod, RpcMulticastBranch,
     RpcPayloadWriter, RpcRegistry, RpcResult, RpcStream, Streaming, Unary,
 };
@@ -63,8 +63,8 @@ async fn expect_response(branch: &mut RpcMulticastBranch, expected: &[u8]) -> Rp
         .reader_mut()
         .read()
         .await?
-        .ok_or(claw_event_router::rpc::RpcError::MissingUnaryFrame)?
-        .map_err(|_method_error| claw_event_router::rpc::RpcError::InvalidFrameState)?;
+        .ok_or(claw_rpc::RpcError::MissingUnaryFrame)?
+        .map_err(|_method_error| claw_rpc::RpcError::InvalidFrameState)?;
     assert_eq!(response.as_ref(), expected);
     drop(response);
     assert!(branch.reader_mut().read().await?.is_none());
@@ -82,10 +82,10 @@ async fn typed_multicast(registry: &RpcRegistry<2, 64, 4>) -> RpcResult<()> {
     let mut branches = branches.into_iter();
     let mut doubled = branches
         .next()
-        .ok_or(claw_event_router::rpc::RpcError::InvalidLaneState)?;
+        .ok_or(claw_rpc::RpcError::InvalidLaneState)?;
     let mut squared = branches
         .next()
-        .ok_or(claw_event_router::rpc::RpcError::InvalidLaneState)?;
+        .ok_or(claw_rpc::RpcError::InvalidLaneState)?;
 
     // The input is typed once. Each target may still define a different
     // Response, Error, and Output contract, so responses remain wire branches.
@@ -127,8 +127,7 @@ async fn send(mut writer: RpcPayloadWriter) -> RpcResult<()> {
 async fn receive_echo(mut branch: RpcMulticastBranch) -> RpcResult<usize> {
     let mut count = 0_usize;
     while let Some(response) = branch.reader_mut().read().await? {
-        let frame = response
-            .map_err(|_method_error| claw_event_router::rpc::RpcError::InvalidFrameState)?;
+        let frame = response.map_err(|_method_error| claw_rpc::RpcError::InvalidFrameState)?;
         println!("{}: {:?}", branch.address(), frame.as_ref());
         count = count.saturating_add(1);
     }
@@ -138,10 +137,9 @@ async fn receive_echo(mut branch: RpcMulticastBranch) -> RpcResult<usize> {
 async fn receive_checksums(mut branch: RpcMulticastBranch) -> RpcResult<usize> {
     let mut count = 0_usize;
     while let Some(response) = branch.reader_mut().read().await? {
-        let frame = response
-            .map_err(|_method_error| claw_event_router::rpc::RpcError::InvalidFrameState)?;
+        let frame = response.map_err(|_method_error| claw_rpc::RpcError::InvalidFrameState)?;
         let bytes = <[u8; 4]>::try_from(frame.as_ref())
-            .map_err(|_size_error| claw_event_router::rpc::RpcError::InvalidFrameState)?;
+            .map_err(|_size_error| claw_rpc::RpcError::InvalidFrameState)?;
         println!(
             "{}: checksum {}",
             branch.address(),
@@ -210,10 +208,10 @@ async fn payload_multicast(registry: &RpcRegistry<2, 64, 4>) -> RpcResult<()> {
     let mut branches = branches.into_iter();
     let echo = branches
         .next()
-        .ok_or(claw_event_router::rpc::RpcError::InvalidLaneState)?;
+        .ok_or(claw_rpc::RpcError::InvalidLaneState)?;
     let checksums = branches
         .next()
-        .ok_or(claw_event_router::rpc::RpcError::InvalidLaneState)?;
+        .ok_or(claw_rpc::RpcError::InvalidLaneState)?;
 
     // Sending and both independent response readers are polled cooperatively.
     // The next request frame cannot reuse storage until both handlers release

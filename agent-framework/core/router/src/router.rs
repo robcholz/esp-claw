@@ -1,4 +1,4 @@
-//! Event Router component runtime.
+//! Low-level Component router runtime.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -9,10 +9,10 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use crate::component::{
+use super::component::{
     Component, ComponentError, ComponentFuture, RegisterContext, RunContext, UnregisterContext,
 };
-use crate::rpc::{RpcError, RpcLaneStorage, RpcRegistration, RpcRegistry, RpcRegistryApi};
+use claw_rpc::{RpcError, RpcLaneStorage, RpcRegistration, RpcRegistry, RpcRegistryApi};
 
 const FIRST_COMPONENT_ID: u64 = 1;
 
@@ -99,10 +99,10 @@ pub struct ComponentCleanupFailure {
     pub error: CleanupError,
 }
 
-/// Terminal failure produced while the Event Router is driven as a Future.
+/// Terminal failure produced while the Router is driven as a Future.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum EventRouterError {
+pub enum RouterError {
     /// A Component's long-lived run future ended successfully without being unloaded.
     #[error("Component exited while still loaded: {id}")]
     ComponentExited {
@@ -123,7 +123,7 @@ pub enum EventRouterError {
     CleanupFailed {
         /// Original reason the Router terminated.
         #[source]
-        cause: Box<EventRouterError>,
+        cause: Box<RouterError>,
         /// Component teardown failures collected before returning.
         failures: Vec<ComponentCleanupFailure>,
     },
@@ -146,21 +146,21 @@ struct ComponentEntry<const M: usize> {
     registrations: Vec<RpcRegistration>,
 }
 
-/// Cooperative Component runtime backed by one task-local RPC registry.
+/// Cooperative Component router backed by one task-local RPC registry.
 ///
-/// The Event Router creates no task or executor. An external executor advances
+/// The Router creates no task or executor. An external executor advances
 /// loaded Components by polling this value as a [`Future`]. [`load`](Self::load)
 /// and [`unload`](Self::unload) mutate the loaded set between polls. Unload is
 /// hard cancellation: Component run futures must be cancellation-safe.
-pub struct EventRouter<const N: usize, const M: usize, const Q: usize> {
+pub struct Router<const N: usize, const M: usize, const Q: usize> {
     registry: RpcRegistry<N, M, Q>,
     components: BTreeMap<ComponentId, ComponentEntry<M>>,
     next_component_id: Option<u64>,
     terminated: bool,
 }
 
-impl<const N: usize, const M: usize, const Q: usize> EventRouter<N, M, Q> {
-    /// Creates an empty Event Router backed by application-lifetime RPC lanes.
+impl<const N: usize, const M: usize, const Q: usize> Router<N, M, Q> {
+    /// Creates an empty Router backed by application-lifetime RPC lanes.
     #[must_use]
     pub fn new(lanes: &'static RpcLaneStorage<N, M, Q>) -> Self {
         Self {
@@ -173,7 +173,7 @@ impl<const N: usize, const M: usize, const Q: usize> EventRouter<N, M, Q> {
 
     /// Registers and loads one Component without starting an executor.
     ///
-    /// The Component begins making progress the next time this Event Router is
+    /// The Component begins making progress the next time this Router is
     /// polled. A failed registration is rolled back before this method returns.
     ///
     /// # Errors
@@ -290,19 +290,19 @@ impl<const N: usize, const M: usize, const Q: usize> EventRouter<N, M, Q> {
     }
 }
 
-impl<const N: usize, const M: usize, const Q: usize> Drop for EventRouter<N, M, Q> {
+impl<const N: usize, const M: usize, const Q: usize> Drop for Router<N, M, Q> {
     fn drop(&mut self) {
         drop(self.cleanup_all());
     }
 }
 
-impl<const N: usize, const M: usize, const Q: usize> Future for EventRouter<N, M, Q> {
-    type Output = Result<(), EventRouterError>;
+impl<const N: usize, const M: usize, const Q: usize> Future for Router<N, M, Q> {
+    type Output = Result<(), RouterError>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.terminated {
-            return Poll::Ready(Err(EventRouterError::PolledAfterTermination));
+            return Poll::Ready(Err(RouterError::PolledAfterTermination));
         }
         let mut completed = None;
         for (id, entry) in &mut this.components {
@@ -323,14 +323,14 @@ impl<const N: usize, const M: usize, const Q: usize> Future for EventRouter<N, M
         };
         this.terminated = true;
         let cause = match result {
-            Ok(()) => EventRouterError::ComponentExited { id },
-            Err(source) => EventRouterError::ComponentFailed { id, source },
+            Ok(()) => RouterError::ComponentExited { id },
+            Err(source) => RouterError::ComponentFailed { id, source },
         };
         let failures = this.cleanup_all();
         if failures.is_empty() {
             Poll::Ready(Err(cause))
         } else {
-            Poll::Ready(Err(EventRouterError::CleanupFailed {
+            Poll::Ready(Err(RouterError::CleanupFailed {
                 cause: Box::new(cause),
                 failures,
             }))
@@ -340,10 +340,10 @@ impl<const N: usize, const M: usize, const Q: usize> Future for EventRouter<N, M
 
 fn component_run<const M: usize>(
     component: SharedComponent<M>,
-    rpc: crate::rpc::RpcClient,
+    rpc: claw_rpc::RpcClient,
 ) -> ComponentFuture<'static> {
     // The guard deliberately owns the Component for its complete run future.
-    // EventRouter drops that future before unload borrows the Component again,
+    // Router drops that future before unload borrows the Component again,
     // and the task-local runtime never sends or concurrently polls this guard.
     #[allow(clippy::await_holding_refcell_ref)]
     Box::pin(async move {
@@ -409,22 +409,20 @@ mod tests {
     use futures_lite::future::block_on;
     use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-    use super::{EventRouter, EventRouterError, LoadError, UnloadError};
-    use crate::component::{
+    use super::{LoadError, Router, RouterError, UnloadError};
+    use crate::{
         Component, ComponentError, ComponentFuture, RegisterContext, RunContext, UnregisterContext,
     };
-    use crate::rpc::{RpcError, RpcFrame, RpcLaneStorage, RpcMethod, Unary};
+    use claw_rpc::{RpcError, RpcFrame, RpcLaneStorage, RpcMethod, Unary};
 
     const FRAME_SIZE: usize = 64;
 
-    fn router() -> EventRouter<4, FRAME_SIZE, 4> {
+    fn router() -> Router<4, FRAME_SIZE, 4> {
         let lanes = Box::leak(Box::new(RpcLaneStorage::new()));
-        EventRouter::new(lanes)
+        Router::new(lanes)
     }
 
-    fn poll_router(
-        router: &mut EventRouter<4, FRAME_SIZE, 4>,
-    ) -> Poll<Result<(), EventRouterError>> {
+    fn poll_router(router: &mut Router<4, FRAME_SIZE, 4>) -> Poll<Result<(), RouterError>> {
         let waker = Waker::noop();
         let mut context = Context::from_waker(waker);
         Pin::new(router).poll(&mut context)
@@ -876,7 +874,7 @@ mod tests {
 
         assert!(matches!(
             poll_router(&mut router),
-            Poll::Ready(Err(EventRouterError::ComponentFailed { id, .. })) if id == component
+            Poll::Ready(Err(RouterError::ComponentFailed { id, .. })) if id == component
         ));
         assert!(matches!(
             router.unload(component),
@@ -927,7 +925,7 @@ mod tests {
 
         assert!(matches!(
             poll_router(&mut router),
-            Poll::Ready(Err(EventRouterError::ComponentExited { id })) if id == component
+            Poll::Ready(Err(RouterError::ComponentExited { id })) if id == component
         ));
         assert!(completing_state.unregistered.get());
         assert!(pending_state.unregistered.get());
@@ -974,8 +972,8 @@ mod tests {
 
         assert!(matches!(
             poll_router(&mut router),
-            Poll::Ready(Err(EventRouterError::CleanupFailed { cause, failures }))
-                if matches!(*cause, EventRouterError::ComponentExited { id } if id == component)
+            Poll::Ready(Err(RouterError::CleanupFailed { cause, failures }))
+                if matches!(*cause, RouterError::ComponentExited { id } if id == component)
                     && failures.len() == 1
                     && failures.first().is_some_and(|failure| failure.id == component)
         ));
@@ -1077,7 +1075,7 @@ mod tests {
 
         assert!(matches!(
             poll_router(&mut router),
-            Poll::Ready(Err(EventRouterError::ComponentExited { id })) if id == completing
+            Poll::Ready(Err(RouterError::ComponentExited { id })) if id == completing
         ));
         assert!(handler_dropped.get());
     }

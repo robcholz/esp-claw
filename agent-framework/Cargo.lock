@@ -400,14 +400,11 @@ dependencies = [
 name = "claw-event-router"
 version = "0.1.0"
 dependencies = [
- "futures-core",
- "futures-lite 2.6.1",
- "futures-util",
- "getset",
+ "claw-router",
+ "claw-rpc",
+ "claw-workflow",
  "static_cell",
- "thiserror",
  "tokio",
- "zerocopy",
 ]
 
 [[package]]
@@ -475,6 +472,32 @@ name = "claw-profile"
 version = "0.1.0"
 dependencies = [
  "dhat",
+]
+
+[[package]]
+name = "claw-router"
+version = "0.1.0"
+dependencies = [
+ "claw-rpc",
+ "futures-lite 2.6.1",
+ "static_cell",
+ "thiserror",
+ "tokio",
+ "zerocopy",
+]
+
+[[package]]
+name = "claw-rpc"
+version = "0.1.0"
+dependencies = [
+ "futures-core",
+ "futures-lite 2.6.1",
+ "futures-util",
+ "getset",
+ "static_cell",
+ "thiserror",
+ "tokio",
+ "zerocopy",
 ]
 
 [[package]]
@@ -547,6 +570,19 @@ dependencies = [
  "futures-util",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "claw-workflow"
+version = "0.1.0"
+dependencies = [
+ "claw-router",
+ "claw-rpc",
+ "futures-core",
+ "futures-lite 2.6.1",
+ "futures-util",
+ "thiserror",
+ "zerocopy",
 ]
 
 [[package]]

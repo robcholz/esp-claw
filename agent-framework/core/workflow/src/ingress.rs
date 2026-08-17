@@ -1,7 +1,5 @@
-//! Typed Event emission through the internal RPC ingress.
+//! Private RPC ingress used to deliver typed Events to Workflow Runtime.
 
-use alloc::string::String;
-use core::fmt;
 use core::mem::size_of;
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -9,174 +7,14 @@ use core::task::{Context, Poll};
 use futures_core::Stream;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-use crate::rpc::{
-    RpcClient, RpcError, RpcFrame, RpcMessage, RpcMethod, RpcPayloadWriter, RpcResult, RpcStream,
-    Streaming, Unary,
+use claw_rpc::{
+    RpcClient, RpcError, RpcFrame, RpcInputMode, RpcMessage, RpcMethod, RpcPayloadWriter,
+    RpcResult, RpcStream, Streaming, Unary,
 };
 
-/// A validated identifier for one Event type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct EventId(String);
-
-impl EventId {
-    /// Returns this Event ID as a string slice.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<&str> for EventId {
-    type Error = EventIdError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::try_from(String::from(value))
-    }
-}
-
-impl TryFrom<String> for EventId {
-    type Error = EventIdError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.is_empty() {
-            return Err(EventIdError::Empty);
-        }
-        for (index, character) in value.char_indices() {
-            let valid = character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.');
-            if !valid {
-                return Err(EventIdError::InvalidCharacter { index, character });
-            }
-        }
-        Ok(Self(value))
-    }
-}
-
-impl AsRef<str> for EventId {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for EventId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-/// Failure returned while parsing an [`EventId`].
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum EventIdError {
-    /// Event IDs cannot be empty.
-    #[error("Event ID cannot be empty")]
-    Empty,
-    /// Event IDs contain only ASCII letters, digits, `_`, `-`, and `.`.
-    #[error("invalid Event ID character {character:?} at byte {index}")]
-    InvalidCharacter {
-        /// Byte offset of the invalid character.
-        index: usize,
-        /// Invalid character found in the input.
-        character: char,
-    },
-}
-
-/// Request cardinality encoded in the internal Event ingress header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum EventCardinality {
-    /// Exactly one Event message.
-    Unary,
-    /// Zero or more Event messages.
-    Streaming,
-}
-
-mod private {
-    use super::{EventCardinality, RpcMessage, RpcStream};
-
-    pub trait Sealed {}
-
-    pub trait InputMode<T>
-    where
-        T: RpcMessage,
-    {
-        type Input;
-
-        fn cardinality() -> EventCardinality;
-        fn into_stream(input: Self::Input) -> RpcStream<T>;
-    }
-}
-
-/// Type-level input cardinality accepted by one [`Event`].
-///
-/// This trait is sealed; use RPC's existing [`Unary`] and [`Streaming`]
-/// marker types.
-pub trait EventInputMode<T>:
-    private::Sealed + private::InputMode<T, Input = Self::ClientInput>
-where
-    T: RpcMessage,
-{
-    /// Value accepted by [`EventEmitter::emit`].
-    type ClientInput;
-}
-
-impl private::Sealed for Unary {}
-
-impl<T> private::InputMode<T> for Unary
-where
-    T: RpcMessage,
-{
-    type Input = T;
-
-    fn cardinality() -> EventCardinality {
-        EventCardinality::Unary
-    }
-
-    fn into_stream(input: Self::Input) -> RpcStream<T> {
-        RpcStream::new(OnceEventStream { value: Some(input) })
-    }
-}
-
-impl<T> EventInputMode<T> for Unary
-where
-    T: RpcMessage,
-{
-    type ClientInput = T;
-}
-
-impl private::Sealed for Streaming {}
-
-impl<T> private::InputMode<T> for Streaming
-where
-    T: RpcMessage,
-{
-    type Input = RpcStream<T>;
-
-    fn cardinality() -> EventCardinality {
-        EventCardinality::Streaming
-    }
-
-    fn into_stream(input: Self::Input) -> RpcStream<T> {
-        input
-    }
-}
-
-impl<T> EventInputMode<T> for Streaming
-where
-    T: RpcMessage,
-{
-    type ClientInput = RpcStream<T>;
-}
-
-/// Compile-time description of one typed Event.
-pub trait Event: 'static {
-    /// Stable Event identifier used by Workflow matching.
-    const ID: &'static str;
-
-    /// Fixed-layout Event payload message.
-    type Message: RpcMessage;
-
-    /// Unary or streaming Event input.
-    type Input: EventInputMode<Self::Message>;
-}
+use super::event::{
+    cardinality, into_stream, EmitError, EmitRejection, Event, EventCardinality, EventId,
+};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Immutable, IntoBytes, KnownLayout, PartialEq, Eq, TryFromBytes)]
@@ -231,7 +69,7 @@ struct InternalEmitHeader {
 /// either the Event ID or opaque Event payload.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Immutable, IntoBytes, KnownLayout, PartialEq, Eq, TryFromBytes)]
-pub struct InternalEmitFrame<const M: usize> {
+pub(super) struct InternalEmitFrame<const M: usize> {
     bytes: [u8; M],
 }
 
@@ -367,7 +205,7 @@ impl<const M: usize> InternalEmitFrame<M> {
 
 /// Decoded metadata from an internal Event Header frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EmitHeader {
+pub(super) struct EmitHeader {
     event_id: EventId,
     cardinality: EventCardinality,
     message_size: usize,
@@ -376,20 +214,8 @@ pub struct EmitHeader {
 impl EmitHeader {
     /// Event ID used by the Workflow matcher.
     #[must_use]
-    pub fn event_id(&self) -> &EventId {
+    pub(super) fn event_id(&self) -> &EventId {
         &self.event_id
-    }
-
-    /// Inner Event input cardinality.
-    #[must_use]
-    pub const fn cardinality(&self) -> EventCardinality {
-        self.cardinality
-    }
-
-    /// Fixed wire size of one inner Event message.
-    #[must_use]
-    pub const fn message_size(&self) -> usize {
-        self.message_size
     }
 }
 
@@ -400,7 +226,7 @@ impl EmitHeader {
 /// directly into a multicast request lane. Business payload bytes are never
 /// decoded or collected in an intermediate buffer.
 #[must_use = "an accepted Event request must be forwarded or discarded"]
-pub struct InternalEmitRequest<const M: usize> {
+pub(super) struct InternalEmitRequest<const M: usize> {
     header: EmitHeader,
     frames: RpcStream<RpcFrame<InternalEmitFrame<M>>>,
 }
@@ -410,7 +236,7 @@ impl<const M: usize> InternalEmitRequest<M> {
     ///
     /// Protocol rejection is returned as the Method's typed error; malformed
     /// RPC framing remains an outer transport error.
-    pub async fn accept(
+    pub(super) async fn accept(
         mut frames: RpcStream<RpcFrame<InternalEmitFrame<M>>>,
     ) -> RpcResult<Result<Self, EmitErrorFrame>> {
         let Some(frame) = frames.next().await else {
@@ -426,7 +252,7 @@ impl<const M: usize> InternalEmitRequest<M> {
 
     /// Returns metadata used for Workflow rule matching and ingress selection.
     #[must_use]
-    pub const fn header(&self) -> &EmitHeader {
+    pub(super) const fn header(&self) -> &EmitHeader {
         &self.header
     }
 
@@ -436,7 +262,7 @@ impl<const M: usize> InternalEmitRequest<M> {
     /// Every destination reads the same shared request frame. This method only
     /// copies bytes from the outer `internal.emit` envelope into that shared
     /// frame once; it does not decode the Event's business payload.
-    pub async fn forward_to(
+    pub(super) async fn forward_to(
         mut self,
         writer: &mut RpcPayloadWriter,
     ) -> RpcResult<Result<(), EmitErrorFrame>> {
@@ -512,7 +338,7 @@ impl<const M: usize> InternalEmitRequest<M> {
     }
 
     /// Validates and consumes an unmatched Event without decoding its payload.
-    pub async fn discard(mut self) -> RpcResult<Result<(), EmitErrorFrame>> {
+    pub(super) async fn discard(mut self) -> RpcResult<Result<(), EmitErrorFrame>> {
         let mut message_count = 0usize;
         let mut message_bytes = 0usize;
         while let Some(frame) = self.frames.next().await {
@@ -545,32 +371,6 @@ impl<const M: usize> InternalEmitRequest<M> {
         }
         Ok(Ok(()))
     }
-}
-
-/// Receiver-side reason an Event was rejected before ownership transfer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum EmitRejection {
-    /// First frame is absent or not a valid Header.
-    InvalidHeader,
-    /// Header Event ID is invalid.
-    InvalidEventId,
-    /// Header Event ID exceeds the wire limit.
-    EventIdTooLong,
-    /// Header cardinality is unknown.
-    InvalidCardinality,
-    /// Event message wire size is zero or unrepresentable.
-    InvalidMessageSize,
-    /// Payload frame metadata or padding is invalid.
-    InvalidPayloadFrame,
-    /// Request EOF occurred partway through a message.
-    TruncatedPayload,
-    /// Unary Event did not contain exactly one message.
-    InvalidUnaryMessageCount,
-    /// Matched Workflow inputs are unavailable or incompatible.
-    DownstreamUnavailable,
-    /// Error code is not recognized by this protocol version.
-    Unknown,
 }
 
 impl EmitRejection {
@@ -608,14 +408,14 @@ impl EmitRejection {
 /// Fixed-layout Method error returned by `internal.emit`.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Immutable, IntoBytes, KnownLayout, PartialEq, Eq, TryFromBytes)]
-pub struct EmitErrorFrame {
+pub(super) struct EmitErrorFrame {
     code: u8,
 }
 
 impl EmitErrorFrame {
     /// Encodes one receiver rejection.
     #[must_use]
-    pub const fn new(rejection: EmitRejection) -> Self {
+    pub(super) const fn new(rejection: EmitRejection) -> Self {
         Self {
             code: rejection.code(),
         }
@@ -623,13 +423,13 @@ impl EmitErrorFrame {
 
     /// Decodes the rejection reason.
     #[must_use]
-    pub fn rejection(&self) -> EmitRejection {
+    fn rejection(&self) -> EmitRejection {
         EmitRejection::from_code(self.code)
     }
 }
 
 /// The unique typed RPC used by all [`EventEmitter`] instances.
-pub struct InternalEmit<const M: usize>;
+pub(super) struct InternalEmit<const M: usize>;
 
 impl<const M: usize> RpcMethod for InternalEmit<M> {
     const ADDRESS: &'static str = "internal.emit";
@@ -640,117 +440,41 @@ impl<const M: usize> RpcMethod for InternalEmit<M> {
     type Output = Unary;
 }
 
-/// Failure returned by [`EventEmitter::emit`].
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum EmitError {
-    /// The Event type declares an invalid Event ID.
-    #[error("invalid Event ID: {0}")]
-    InvalidEventId(#[from] EventIdError),
-    /// Local Event metadata cannot be represented by the ingress protocol.
-    #[error("Event cannot be encoded: {0:?}")]
-    Encoding(EmitRejection),
-    /// RPC transport or runtime failure.
-    #[error(transparent)]
-    Rpc(#[from] RpcError),
-    /// WorkflowRuntime rejected the Event before ownership transfer.
-    #[error("Event was rejected: {0:?}")]
-    Rejected(EmitRejection),
+pub(super) const fn assert_frame_capacity<const M: usize>() {
+    assert!(
+        M > size_of::<InternalEmitHeader>(),
+        "Event emitter requires room for its header and at least one data byte"
+    );
 }
 
-/// Typed caller façade for the unique `internal.emit` RPC.
-#[derive(Clone)]
-pub struct EventEmitter<const M: usize> {
-    rpc: RpcClient,
-}
-
-impl<const M: usize> EventEmitter<M> {
-    /// Wraps an existing client without creating another registry or transport.
-    #[must_use]
-    pub const fn new(rpc: RpcClient) -> Self {
-        const {
-            assert!(
-                M > size_of::<InternalEmitHeader>(),
-                "Event emitter requires room for its header and at least one data byte"
-            );
-        }
-        Self { rpc }
+pub(super) async fn emit<E, const M: usize>(
+    rpc: &RpcClient,
+    input: <E::Input as RpcInputMode<E::Message>>::ClientInput,
+) -> Result<(), EmitError>
+where
+    E: Event,
+{
+    const {
+        assert!(
+            E::ID.len() <= InternalEmitFrame::<M>::data_capacity(),
+            "Event ID exceeds Event Router frame capacity"
+        );
     }
-
-    /// Emits one typed Event and waits until WorkflowRuntime accepts ownership.
-    ///
-    /// This does not wait for matching Workflow executions or downstream RPCs
-    /// to complete.
-    ///
-    /// An Event ID that cannot fit in the Router's frame capacity is rejected
-    /// at compile time:
-    ///
-    /// ```compile_fail
-    /// use claw_event_router::event::{Event, EventEmitter};
-    /// use claw_event_router::rpc::Unary;
-    ///
-    /// struct EventIdExceedsFrame;
-    ///
-    /// impl Event for EventIdExceedsFrame {
-    ///     const ID: &'static str =
-    ///         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    ///     type Message = [u8; 1];
-    ///     type Input = Unary;
-    /// }
-    ///
-    /// fn emitter() -> &'static EventEmitter<64> {
-    ///     loop {}
-    /// }
-    ///
-    /// fn main() {
-    ///     let _ = emitter().emit::<EventIdExceedsFrame>([0]);
-    /// }
-    /// ```
-    pub async fn emit<E>(
-        &self,
-        input: <E::Input as EventInputMode<E::Message>>::ClientInput,
-    ) -> Result<(), EmitError>
-    where
-        E: Event,
-    {
-        const {
-            assert!(
-                E::ID.len() <= InternalEmitFrame::<M>::data_capacity(),
-                "Event ID exceeds Event Router frame capacity"
-            );
+    let event_id = EventId::try_from(E::ID)?;
+    let header =
+        InternalEmitFrame::<M>::new_header(&event_id, cardinality::<E>(), size_of::<E::Message>())
+            .map_err(EmitError::Encoding)?;
+    let frames = RpcStream::new(EncodedEventStream::new(header, into_stream::<E>(input)));
+    let outcome = rpc.call::<InternalEmit<M>>(frames)?.await?;
+    match outcome {
+        Ok(accepted) => {
+            accepted.view()?;
+            Ok(())
         }
-        let event_id = EventId::try_from(E::ID)?;
-        let cardinality = <E::Input as private::InputMode<E::Message>>::cardinality();
-        let header =
-            InternalEmitFrame::<M>::new_header(&event_id, cardinality, size_of::<E::Message>())
-                .map_err(EmitError::Encoding)?;
-        let messages = <E::Input as private::InputMode<E::Message>>::into_stream(input);
-        let frames = RpcStream::new(EncodedEventStream::new(header, messages));
-        let outcome = self.rpc.call::<InternalEmit<M>>(frames)?.await?;
-        match outcome {
-            Ok(accepted) => {
-                accepted.view()?;
-                Ok(())
-            }
-            Err(error) => {
-                let rejection = error.view().map_err(EmitError::Rpc)?.rejection();
-                Err(EmitError::Rejected(rejection))
-            }
+        Err(error) => {
+            let rejection = error.view().map_err(EmitError::Rpc)?.rejection();
+            Err(EmitError::Rejected(rejection))
         }
-    }
-}
-
-struct OnceEventStream<T> {
-    value: Option<T>,
-}
-
-impl<T> Unpin for OnceEventStream<T> {}
-
-impl<T> Stream for OnceEventStream<T> {
-    type Item = RpcResult<T>;
-
-    fn poll_next(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.get_mut().value.take().map(Ok))
     }
 }
 
@@ -838,11 +562,11 @@ mod tests {
     use futures_util::stream;
 
     use super::*;
-    use crate::rpc::{
+    use crate::{EventEmitter, Rule};
+    use claw_rpc::{
         RpcAddress, RpcContext, RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, RpcStream,
         Streaming, Unary,
     };
-    use crate::workflow::Rule;
 
     #[test]
     fn internal_emit_frame_uses_router_frame_capacity() {
@@ -967,8 +691,8 @@ mod tests {
                 .header()
                 .expect("decode header");
             assert_eq!(header.event_id().as_str(), LargeUnaryEvent::ID);
-            assert_eq!(header.cardinality(), EventCardinality::Unary);
-            assert_eq!(header.message_size(), 300);
+            assert_eq!(header.cardinality, EventCardinality::Unary);
+            assert_eq!(header.message_size, 300);
 
             let mut payload = Vec::new();
             for frame in frames {
@@ -1014,7 +738,7 @@ mod tests {
                     .expect("streaming header")
                     .header()
                     .expect("decode streaming header");
-                assert_eq!(header.cardinality(), EventCardinality::Streaming);
+                assert_eq!(header.cardinality, EventCardinality::Streaming);
                 assert_eq!(
                     frames
                         .next()

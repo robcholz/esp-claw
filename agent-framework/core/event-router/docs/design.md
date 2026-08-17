@@ -1,6 +1,6 @@
 我觉得我们这一路讨论下来，整个模型已经收敛得比较干净了。最大的变化是：
 
-> **EventRouter 不再是传统 Event Bus，而是整个组件运行时的核心。**
+> **EventRouter 不是传统 Event Bus，而是 `Router + WorkflowRuntime` 的组合。**
 
 它统一管理 Component 生命周期、RPC 注册与调用，以及由 Event 驱动的数据化 Workflow。
 
@@ -15,58 +15,70 @@
                      │
                EventEmitter
                      │
-              EventRouter Runtime
-          ┌────────────┴────────────┐
-          │                         │
-     RpcRegistry             WorkflowRuntime
-          │                         │
- internal.emit + RPC         Workflow JSON
+                 EventRouter
+          ┌──────────┴──────────┐
+          │                     │
+        Router           WorkflowRuntime
+          │                     │
+ RpcRegistry + Components   Workflow JSON
 ```
 
 RPC 是最底层的调用协议。
 
-EventRouter 建立在 RPC 之上，并由两个平级的内部模块构成：
+这里必须区分两个公开概念：
 
 ```text
-RpcRegistry
-WorkflowRuntime
+Router = RpcRegistry + Component lifecycle/poll
+EventRouter = Router + WorkflowRuntime
 ```
 
 其中：
 
-* `RpcRegistry` 管理所有可调用的 RPC；
+* `Router` 管理 RpcRegistry、Component 生命周期和 cooperative poll；
 * `WorkflowRuntime` 管理并解释执行 Workflow JSON；
+* `EventRouter` 把二者组合成完整的 Event 路由运行时；
 * `EventEmitter` 将 typed Event 编码到唯一的 `internal.emit` RPC；
-* `WorkflowRuntime` 本身也是一个 Component，并在 EventRouter 构造时注册
-  `internal.emit` 等内建 RPC。
+* `WorkflowRuntime` 作为 EventRouter 内第一个 Component，注册唯一的
+  `internal.emit` RPC。
 
-## Rust package 和 module 边界
+## Rust crate 边界
 
-当前实现保持一个 library crate：
+实现按单向依赖拆成四个 `no_std` library crate：
 
 ```text
+claw-rpc
+   ↑
+claw-router
+   ↑
+claw-workflow
+   ↑
 claw-event-router
-├── rpc/          # typed RPC、runtime wire calls、registry、static lanes
-├── workflow/     # Workflow 定义、匹配和解释执行
-├── event/        # typed Event、EventEmitter 和 internal.emit wire protocol
-├── component/    # Component 生命周期与 registration
-└── runtime       # EventRouter 组合根
 ```
 
-这些首先是同一个 crate 内的领域 module，而不是五个独立 crate。这样既可以通过 module visibility 保持依赖方向，也不会过早引入跨 crate error、feature、version 和构建管理成本。
+`claw-rpc` 提供 typed RPC、runtime wire calls、registry 和 static lanes。
+`claw-router` 提供 Component interface、三个 lifecycle Context 和低层 Router。
+`claw-workflow` 提供 Event、EventEmitter、Workflow definition、匹配与执行。
+`claw-event-router` 只负责组合 `Router + WorkflowRuntime`，并且不公开 WorkflowRuntime。
 
-`EventRouter` 是 runtime 的公开组合根类型，不再额外建立一个含义重叠的 `router` module。未来只有当某一层需要被其他 crate 独立依赖、需要独立 feature/平台构建，或需要用 crate boundary 强制单向依赖时，才将它提取成独立 library crate。例如 RPC 真正出现 EventRouter 之外的消费者后，可以独立为 `claw-rpc`。
+`claw-workflow` 内部继续按语义边界拆分：`event.rs` 只提供公开的 typed Event 声明与
+`EventEmitter`；`ingress.rs` 私有实现 `internal.emit` 的 frame 编解码和接收请求；
+`runtime.rs` 负责 Workflow 匹配、multicast 和执行。`InternalEmit*`、Header 和 wire error
+frame 都不是公共 API。
+
+单独的 `claw-router` 是为了保持 crate DAG 无环：WorkflowRuntime 实现 Component，因此
+workflow 依赖 router；最终 EventRouter 再依赖 workflow 完成组合。`RunContext` 只提供
+`rpc()`，EventEmitter 在 workflow 边界用这个 client 构造，router 不反向依赖 workflow。
 
 当前已实现的 RPC API 位于：
 
 ```rust
-use claw_event_router::rpc::{RpcMethod, RpcRegistry};
+use claw_rpc::{RpcMethod, RpcRegistry};
 ```
 
 Registry 必须显式接收 application-lifetime lane storage：
 
 ```rust
-use claw_event_router::rpc::{RpcLaneStorage, RpcRegistry};
+use claw_rpc::{RpcLaneStorage, RpcRegistry};
 use static_cell::ConstStaticCell;
 
 static RPC_LANES: ConstStaticCell<RpcLaneStorage<4, 4096, 8>> =
@@ -78,9 +90,9 @@ fn build_registry() -> RpcRegistry<4, 4096, 8> {
 }
 ```
 
-`RpcRegistry` 由 EventRouter 普通拥有；它在内部用一个 task-local `Rc` 保存非泛型
+`RpcRegistry` 由 Router 普通拥有；它在内部用一个 task-local `Rc` 保存非泛型
 registry core，`RpcClient` 只持有对应的 `Weak`。因此 client 不携带 lane const generic，
-也不会延长 EventRouter/registry 的生命周期，调用方不需要手动给 `RpcRegistry` 包一层
+也不会延长 Router/registry 的生命周期，调用方不需要手动给 `RpcRegistry` 包一层
 `Rc`。
 
 ---
@@ -115,7 +127,7 @@ RPC Handler
 概念接口：
 
 ```rust
-use claw_event_router::rpc::{RpcFrame, RpcMethod, Streaming, Unary};
+use claw_rpc::{RpcFrame, RpcMethod, Streaming, Unary};
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 #[repr(C)]
@@ -448,7 +460,7 @@ trait Component<const M: usize> {
 
 * `register()` 和 `unregister()` 是同步、短小、不可阻塞的装配操作；
 * `run()` 是 Component 唯一的顶层异步生命周期；
-* EventRouter 以 Component 为生命周期管理单位，而不是管理 Component 内部零散的 task；
+* Router 以 Component 为生命周期管理单位，而不是管理 Component 内部零散的 task；
 * Component 内部如果需要多个并发循环，应当在 `run()` 中使用 `select!`、`join!` 等结构化并发自行组织。
 
 ## register
@@ -462,7 +474,7 @@ trait Component<const M: usize> {
 
 `register()` 不进入长期运行循环，也不执行网络连接、异步设备初始化等需要等待的工作。这类异步启动逻辑应当放进 `run()`。
 
-EventRouter 应记录 Component 在注册阶段创建的所有 registration，并在卸载时自动清理，避免 Component 自己逐个注销导致遗漏。
+Router 应记录 Component 在注册阶段创建的所有 registration，并在卸载时自动清理，避免 Component 自己逐个注销导致遗漏。
 
 ## run
 
@@ -514,7 +526,7 @@ mailbox 只是有状态 Component 的内部实现模式，不是 EventRouter 的
 * 移除残余 registration metadata；
 * 完成不需要等待的最终收尾。
 
-动态卸载采用 hard cancellation。EventRouter 可以在任意 suspension point drop
+动态卸载采用 hard cancellation。Router 可以在任意 suspension point drop
 `run()` future，因此 Component 的 run future 必须 cancellation-safe，不能依赖 future
 尾部代码一定执行。必须完成的最终资源释放放在同步 `unregister()` 或 Component 自身的
 `Drop` 中。
@@ -683,9 +695,10 @@ WorkflowDefinition {
 }
 ```
 
-`load()` / `unload()` 修改之后新 Event 使用的 definition 集合，并保持 load 顺序进行匹配；
-已经 running 的 execution 持有自己的 step snapshot，不会被 definition unload 中途改写。JSON
-解析、条件、循环和 workflow control RPC 尚未进入这一阶段。
+Workflow control RPC 修改之后新 Event 使用的 definition 集合，并保持 load 顺序进行匹配；
+已经 running 的 execution 持有自己的 step snapshot，不会被 definition unload 中途改写。
+WorkflowRuntime 本身不作为公共 Rust handle 暴露，外部 Component 不能直接调用它的可变方法。
+JSON 解析、条件、循环和 workflow control RPC 的具体 wire protocol 尚未进入这一阶段。
 
 每个匹配结果的第一个 step 由一次 request-side multicast 启动。每个独立 response branch
 随后成为一个 running Workflow execution。`WorkflowRuntime::run()` 以 round-robin 方式每轮
@@ -725,14 +738,16 @@ WorkflowRuntime 作为 Component load 进 EventRouter 时，将统一 Event 入�
 ```text
 WorkflowRuntime
     │ implements internal.emit once
-    │ optionally implements workflow control RPCs
+    │ owns workflow control RPCs
     ▼
 RpcRegistry
 ```
 
 每一种 Event 不单独注册 endpoint，也不存在
 `register_event::<GatewayMessageReceived>()`。所有 Event 都通过唯一的 `internal.emit` 进入
-WorkflowRuntime。其他 Component 也可以通过 workflow control RPC 直接启动 Workflow：
+WorkflowRuntime。除 Event ingress 外，Workflow definition 的加载、卸载和显式启动都只能通过
+workflow control RPC 与外部 Component 交互；EventRouter 不公开可变 Runtime handle。具体
+control RPC wire format将在对应阶段实现：
 
 ```text
 Agent
@@ -833,6 +848,10 @@ Streaming<InternalEmitFrame<M>>
     ↓ RpcClient.call::<InternalEmit<M>>()
 internal.emit
 ```
+
+这里的 `InternalEmitFrame`、`InternalEmitRequest` 和 `EmitErrorFrame` 都位于私有
+`workflow::ingress` 实现中。Component 只能通过 `EventEmitter` 产生 Event，不能直接注册、
+构造或解析这套内部协议。
 
 在这次 RPC 中，`EventEmitter` 是 caller，WorkflowRuntime 是 handler。WorkflowRuntime
 接收到的 Event 位于 `InternalEmit` 的 request/input 方向；`RpcMethod::Output` 只可能返回给
@@ -1038,42 +1057,51 @@ EventRouter 是整个 Runtime 的组合根。
 
 ```text
 EventRouter
-├── RpcRegistry
-│   └── internal.emit
-├── WorkflowRuntime
-└── Components
+├── Router
+│   ├── RpcRegistry
+│   │   └── internal.emit
+│   └── Components
+│       ├── WorkflowRuntime
+│       └── Other Components
+└── WorkflowRuntime is mandatory
 ```
 
-它负责：
+底层 `Router` 负责：
 
 * 构造 RpcRegistry；
-* 构造 WorkflowRuntime；
-* 向 WorkflowRuntime 提供 RpcRegistry 调用能力；
-* 为 WorkflowRuntime 注册唯一的 `internal.emit` Event 入口；
 * 为 Component 提供复用 `RpcClient` 的 typed EventEmitter；
-* 动态注册其他 Components；
+* 动态注册 Components；
 * 管理 Component 生命周期；
 * 驱动 Component 的 `register/run/unregister`；
 * 作为一个 `Future` 被外部 Executor poll；
 * 允许在两次 poll 之间同步 load/unload Component。
 
+`EventRouter` 内部创建 WorkflowRuntime，并把它作为第一个 Component 装入 Router；application
+不能构造、替换或取得 Runtime handle。EventRouter 将后续 Component lifecycle 和
+`Future::poll` 委托给 Router。运行观察面由 `workflow_info()` 返回聚合 execution counters 和
+last failure 的 immutable `WorkflowInfo` snapshot；较重的 definition catalog 由单独的
+`workflow_definitions()` 按需复制。这样查询运行状态不会复制所有 Workflow，同时裸 Router
+不会被误认为已经具备 Event matching 和 Workflow 执行能力，也不会绕过 RPC 修改
+WorkflowRuntime。
+
 构造过程：
 
 ```text
-EventRouter::new()
-├── create RpcRegistry
-├── create WorkflowRuntime
-├── connect WorkflowRuntime to RpcRegistry
-├── register internal.emit and WorkflowRuntime control RPCs
-├── create EventEmitter facade
-└── accept dynamic Components
+EventRouter::new(rpc_lanes)
+├── Router::new(rpc_lanes)
+├── WorkflowRuntime::new()                  # internal
+├── Router::load(workflow_runtime)          # internal
+│   ├── register internal.emit
+│   └── receive RpcClient in RunContext
+├── retain immutable WorkflowRuntime view
+└── accept additional Components
 ```
 
 ---
 
 # 11. 执行模型
 
-EventRouter 本身不是 Platform Executor。
+Router 和 EventRouter 都不是 Platform Executor。
 
 它不负责：
 
@@ -1083,10 +1111,11 @@ EventRouter 本身不是 Platform Executor。
 * 平台 reactor；
 * 通用 task spawning。
 
-EventRouter 本身实现 `Future`，不额外提供含义重复的 `run()` 方法：
+Router 实现 `Future`；EventRouter 也实现 `Future` 并直接委托给内部 Router。二者都不额外
+提供含义重复的 `run()` 方法：
 
 ```rust
-let mut event_router = EventRouter::new(rpc_lanes);
+let mut event_router = EventRouter::new(rpc_lanes)?;
 event_router.load(Box::new(component))?;
 (&mut event_router).await?;
 ```
@@ -1117,7 +1146,7 @@ Components + WorkflowRuntime + RpcRegistry
 
 # 12. Component 驱动
 
-EventRouter 以“一份 Component 对应一个持久化顶层 `run()` future”为基本模型：
+Router 以“一份 Component 对应一个持久化顶层 `run()` future”为基本模型：
 
 ```text
 ComponentId
@@ -1125,9 +1154,9 @@ ComponentId
     ↔ one run future
 ```
 
-EventRouter 只管理 Component 的顶层生命周期，不向 Component 暴露 `attach_task/unattach_task` 作为一等 API。
+Router 只管理 Component 的顶层生命周期，不向 Component 暴露 `attach_task/unattach_task` 作为一等 API。
 
-Component future 保存在 EventRouter 的 Component entry 中，而不是保存在一次临时的
+Component future 保存在 Router 的 Component entry 中，而不是保存在一次临时的
 `run()` 调用栈上。因此外层等待被 `select` 取消后，下一次 poll 会继续原 Component
 future，不会重新创建或丢失其异步状态。
 
@@ -1153,11 +1182,11 @@ Box::pin(async move {
 这保持了清晰的职责边界：
 
 ```text
-EventRouter 管理 Component 生命周期
+Router 管理 Component 生命周期
 Component 管理自己的内部并发
 ```
 
-EventRouter 不需要理解 Component 内部具体在等待 timer、socket、mailbox 还是其他异步源。
+Router 不需要理解 Component 内部具体在等待 timer、socket、mailbox 还是其他异步源。
 
 如果 Component 需要执行：
 
@@ -1171,24 +1200,25 @@ large parsing task
 
 如何 offload、使用什么 worker、如何设置队列和背压，都是该 Component 自己的职责。
 
-EventRouter 只要求：
+Router 只要求：
 
-> Component 的 `run()` 必须是 cooperative 的，不能长时间阻塞负责驱动 EventRouter 的线程。
+> Component 的 `run()` 必须是 cooperative 的，不能长时间阻塞负责驱动 Router 的线程。
 
 ---
 
 # 13. 动态加载、卸载与异步驱动
 
-Caller 面向的是 EventRouter 的动态 Component 管理 API：
+Caller 可以直接使用 Router 的动态 Component 管理 API；EventRouter 对其他 Component 委托
+同样的 API：
 
 ```rust
 let id = router.load(Box::new(component))?;
 router.unload(id)?;
 ```
 
-`EventRouter::load()` 和 `EventRouter::unload()` 都接收 `&mut self` 并同步完成生命周期变更。
-它们只能在一次 `Future::poll` 返回之后、下一次 poll 开始之前调用。Rust 的独占借用保证
-它们不会与 EventRouter 的一次 poll 同时执行。
+`Router::load()` / `Router::unload()` 以及 EventRouter 的委托方法都接收 `&mut self`，并同步
+完成生命周期变更。它们只能在一次 `Future::poll` 返回之后、下一次 poll 开始之前调用。
+Rust 的独占借用保证它们不会与同一个 Router 的一次 poll 同时执行。
 
 ## 动态加载
 
@@ -1509,7 +1539,7 @@ Component Runtime 采用以下明确约束：
     ↓
 一个顶层 run Future
     ↓
-EventRouter 负责加载、停止和卸载
+Router 负责加载、停止和卸载
 ```
 
 不采用 `attach_task/unattach_task` 作为公开 Component API。原因是它会把 Component 内部并发和 task supervision 泄漏给 EventRouter，使一个 Component 对应 0..N 个独立生命周期，增加失败、退出、卸载和资源共享语义。
@@ -1560,7 +1590,7 @@ Workflow 本身不是 Component，也不是 Rust handler。
 
 ## WorkflowRuntime
 
-EventRouter 内部的 Component，负责管理和解释 Workflow JSON、只按 Event ID 匹配，并通过 RpcRegistry 的 runtime-addressed call 原样转发 opaque payload 和执行 RPC steps。
+EventRouter 内部的必选 Component，负责管理和解释 Workflow JSON、只按 Event ID 匹配，并通过 RpcRegistry 的 runtime-addressed call 原样转发 opaque payload 和执行 RPC steps。它不是公共 Rust handle；外部可变交互只能走其 RPC，观察则统一读取 `EventRouter::workflow_info()` 返回的 `WorkflowInfo` snapshot。
 
 ## Event
 
@@ -1568,7 +1598,7 @@ EventRouter 内部的 Component，负责管理和解释 Workflow JSON、只按 E
 
 ## EventEmitter
 
-`internal.emit` 的 typed caller facade。`EventEmitter<M>` 从 EventRouter 的 RPC frame capacity 继承 `M`；`emit::<E>(input)` 检查具体 Event 的 message 和 cardinality，并将 Event ID 与 opaque payload 编码到统一的 `InternalEmitFrame<M>` stream。每一种 Event 不单独注册 RPC endpoint。
+Workflow Event ingress 的公开 typed producer。`EventEmitter<M>` 从 EventRouter 的 RPC frame capacity 继承 `M`；`emit::<E>(input)` 检查具体 Event 的 message 和 cardinality。内部仍通过唯一的 `internal.emit` endpoint 传输 Event ID 与 opaque payload，但其 frame、header 和 request parser 不属于公共 API。每一种 Event 不单独注册 RPC endpoint。
 
 ## Adapter RPC
 
@@ -1576,8 +1606,13 @@ Workflow 中显式的 typed 转换节点。它是第一个解释 Event payload �
 
 ## EventRouter
 
-整个运行时的组合根，由平级的 RpcRegistry 和 WorkflowRuntime 构成，并负责所有 Component 的生命周期与异步运行。
+完整 Event 路由运行时的组合根，定义为 `Router + WorkflowRuntime`。
+
+## Router
+
+底层 Component 路由器，拥有 RpcRegistry，负责 Component 的注册、生命周期和 cooperative
+poll，但自身不匹配 Event，也不解释 Workflow。
 
 最终可以浓缩成一句话：
 
-> **EventRouter 是一个由外部 Executor 驱动的组件运行时。Component 通过 typed EventEmitter 将 Event 编码进唯一的 `internal.emit` RPC；WorkflowRuntime 只按 Event ID 选择 Workflow，并将 opaque payload 原样转发给 typed Adapter RPC，再解释执行后续 RPC 调用流。**
+> **Router 负责 RPC、Component 生命周期和 poll；EventRouter = Router + WorkflowRuntime。Component 通过 typed EventEmitter 将 Event 编码进唯一的 `internal.emit` RPC；WorkflowRuntime 只按 Event ID 选择 Workflow，并将 opaque payload 原样转发给 typed Adapter RPC，再解释执行后续 RPC 调用流。**

@@ -1,9 +1,9 @@
-//! Workflow definitions and Event ID rule matching.
+//! Event ID matching rules.
 
 use alloc::string::String;
 use core::fmt;
 
-pub use crate::event::{EventId, EventIdError};
+use super::EventId;
 
 /// A validated Event ID glob used by the Workflow Runtime.
 ///
@@ -141,8 +141,10 @@ fn glob_matches(pattern: &[u8], event_id: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
+    #![allow(missing_docs)]
 
-    use super::{EventId, EventIdError, Rule, RuleError};
+    use super::super::EventId;
+    use super::{Rule, RuleError};
 
     fn event_id(value: &str) -> EventId {
         EventId::try_from(value).expect("valid test Event ID")
@@ -150,32 +152,6 @@ mod tests {
 
     fn rule(value: &str) -> Rule {
         Rule::try_from(value).expect("valid test Rule")
-    }
-
-    #[test]
-    fn event_id_accepts_flat_and_dotted_identifiers() {
-        assert!(EventId::try_from("aabbbbccc").is_ok());
-        assert!(EventId::try_from("aaa.bbb").is_ok());
-        assert!(EventId::try_from("device-1_status.2").is_ok());
-    }
-
-    #[test]
-    fn event_id_rejects_empty_or_pattern_values() {
-        assert_eq!(EventId::try_from(""), Err(EventIdError::Empty));
-        assert!(matches!(
-            EventId::try_from("aaa.*"),
-            Err(EventIdError::InvalidCharacter { .. })
-        ));
-    }
-
-    #[test]
-    fn event_id_rejects_non_identifier_characters() {
-        for value in ["aaa bbb", "aaa/bbb", "事件"] {
-            assert!(matches!(
-                EventId::try_from(value),
-                Err(EventIdError::InvalidCharacter { .. })
-            ));
-        }
     }
 
     #[test]

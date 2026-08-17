@@ -1,4 +1,4 @@
-//! Component lifecycle interface.
+//! Component lifecycle interface owned by Event Router.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -7,8 +7,7 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
 
-use crate::event::EventEmitter;
-use crate::rpc::{RpcClient, RpcError, RpcHandler, RpcMethod, RpcRegistration, RpcRegistryApi};
+use claw_rpc::{RpcClient, RpcError, RpcHandler, RpcMethod, RpcRegistration, RpcRegistryApi};
 
 /// Result returned by Component lifecycle operations.
 pub type ComponentResult<T> = Result<T, ComponentError>;
@@ -43,7 +42,8 @@ pub struct RegisterContext<'a, const M: usize> {
 }
 
 impl<'a, const M: usize> RegisterContext<'a, M> {
-    pub(crate) fn new(
+    #[doc(hidden)]
+    pub fn new(
         registry: &'a dyn RpcRegistryApi<M>,
         registrations: &'a mut Vec<RpcRegistration>,
     ) -> Self {
@@ -69,8 +69,8 @@ impl<'a, const M: usize> RegisterContext<'a, M> {
     /// A method whose fixed-layout message exceeds `M` does not compile:
     ///
     /// ```compile_fail
-    /// use claw_event_router::component::{ComponentResult, RegisterContext};
-    /// use claw_event_router::rpc::{RpcFrame, RpcMethod, Unary};
+    /// use claw_router::{ComponentResult, RegisterContext};
+    /// use claw_rpc::{RpcFrame, RpcMethod, Unary};
     ///
     /// struct TooLarge;
     ///
@@ -114,7 +114,8 @@ pub struct RunContext<const M: usize> {
 }
 
 impl<const M: usize> RunContext<M> {
-    pub(crate) fn new(rpc: RpcClient) -> Self {
+    #[doc(hidden)]
+    pub const fn new(rpc: RpcClient) -> Self {
         Self { rpc }
     }
 
@@ -122,12 +123,6 @@ impl<const M: usize> RunContext<M> {
     #[must_use]
     pub fn rpc(&self) -> &RpcClient {
         &self.rpc
-    }
-
-    /// Returns a typed Event emitter backed by this Component's RPC client.
-    #[must_use]
-    pub fn emitter(&self) -> EventEmitter<M> {
-        EventEmitter::new(self.rpc.clone())
     }
 }
 
@@ -137,7 +132,8 @@ pub struct UnregisterContext<'a> {
 }
 
 impl UnregisterContext<'_> {
-    pub(crate) fn new() -> Self {
+    #[doc(hidden)]
+    pub const fn new() -> Self {
         Self {
             marker: PhantomData,
         }
@@ -201,7 +197,7 @@ mod tests {
     use super::{
         Component, ComponentError, ComponentFuture, RegisterContext, RunContext, UnregisterContext,
     };
-    use crate::rpc::{
+    use claw_rpc::{
         RpcError, RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, RpcRegistryApi, Unary,
     };
 

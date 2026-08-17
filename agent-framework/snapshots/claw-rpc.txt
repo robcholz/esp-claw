@@ -1,0 +1,201 @@
+pub mod claw_rpc
+#[non_exhaustive] pub enum claw_rpc::RpcAddressError
+pub claw_rpc::RpcAddressError::InvalidFormat(alloc::boxed::Box<str>)
+#[non_exhaustive] pub enum claw_rpc::RpcError
+pub claw_rpc::RpcError::Address(claw_rpc::RpcAddressError)
+pub claw_rpc::RpcError::AlreadyRegistered(claw_rpc::RpcAddress)
+pub claw_rpc::RpcError::CompletedCallPolled
+pub claw_rpc::RpcError::DirectSelfCall(claw_rpc::RpcAddress)
+pub claw_rpc::RpcError::EmptyMulticast
+pub claw_rpc::RpcError::EndpointRevoked(claw_rpc::RpcAddress)
+pub claw_rpc::RpcError::FrameReaderClosed
+pub claw_rpc::RpcError::FrameTooLarge
+pub claw_rpc::RpcError::FrameTooLarge::capacity: usize
+pub claw_rpc::RpcError::FrameTooLarge::size: usize
+pub claw_rpc::RpcError::FrameWriterClosed
+pub claw_rpc::RpcError::IdentifierExhausted
+pub claw_rpc::RpcError::InvalidFrameState
+pub claw_rpc::RpcError::InvalidLaneState
+pub claw_rpc::RpcError::InvalidMessageFrame
+pub claw_rpc::RpcError::InvalidMessageFrame::message_type: &'static str
+pub claw_rpc::RpcError::LaneBatchTooLarge
+pub claw_rpc::RpcError::LaneBatchTooLarge::limit: usize
+pub claw_rpc::RpcError::LaneBatchTooLarge::requested: usize
+pub claw_rpc::RpcError::LaneWaiterCapacityExceeded
+pub claw_rpc::RpcError::LaneWaiterCapacityExceeded::limit: usize
+pub claw_rpc::RpcError::MissingUnaryFrame
+pub claw_rpc::RpcError::MulticastCallerInputMismatch
+pub claw_rpc::RpcError::MulticastCallerInputMismatch::address: claw_rpc::RpcAddress
+pub claw_rpc::RpcError::MulticastCallerInputMismatch::expected_mode: &'static str
+pub claw_rpc::RpcError::MulticastCallerInputMismatch::expected_request: &'static str
+pub claw_rpc::RpcError::MulticastCallerInputMismatch::registered_mode: &'static str
+pub claw_rpc::RpcError::MulticastCallerInputMismatch::registered_request: &'static str
+pub claw_rpc::RpcError::MulticastInputMismatch
+pub claw_rpc::RpcError::MulticastInputMismatch::actual: claw_rpc::RpcAddress
+pub claw_rpc::RpcError::MulticastInputMismatch::expected: claw_rpc::RpcAddress
+pub claw_rpc::RpcError::NestedLaneExhausted
+pub claw_rpc::RpcError::NestedLaneExhausted::limit: usize
+pub claw_rpc::RpcError::NotFound(claw_rpc::RpcAddress)
+pub claw_rpc::RpcError::PayloadWriteZero
+pub claw_rpc::RpcError::RegistryDropped
+pub claw_rpc::RpcError::SignatureMismatch
+pub claw_rpc::RpcError::SignatureMismatch::address: claw_rpc::RpcAddress
+pub claw_rpc::RpcError::SignatureMismatch::expected: &'static str
+pub claw_rpc::RpcError::SignatureMismatch::registered: &'static str
+pub claw_rpc::RpcError::StaleRegistration(claw_rpc::RpcAddress)
+#[non_exhaustive] pub enum claw_rpc::RpcGroupError
+pub claw_rpc::RpcGroupError::InvalidFormat(alloc::boxed::Box<str>)
+pub struct claw_rpc::RpcAddress(_)
+impl core::convert::AsRef<str> for claw_rpc::RpcAddress
+pub fn claw_rpc::RpcAddress::as_ref(&self) -> &str
+impl core::convert::TryFrom<&str> for claw_rpc::RpcAddress
+pub type claw_rpc::RpcAddress::Error = claw_rpc::RpcAddressError
+pub fn claw_rpc::RpcAddress::try_from(value: &str) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Display for claw_rpc::RpcAddress
+pub fn claw_rpc::RpcAddress::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_rpc::RpcCallId
+impl claw_rpc::RpcCallId
+pub fn claw_rpc::RpcCallId::value(&self) -> u64
+pub struct claw_rpc::RpcClient
+impl claw_rpc::RpcClient
+pub fn claw_rpc::RpcClient::call<M>(&self, input: <<M as claw_rpc::RpcMethod>::Input as claw_rpc::RpcInputMode<<M as claw_rpc::RpcMethod>::Request>>::ClientInput) -> claw_rpc::RpcResult<<<M as claw_rpc::RpcMethod>::Output as claw_rpc::RpcOutputMode<<M as claw_rpc::RpcMethod>::Response, <M as claw_rpc::RpcMethod>::Error>>::ClientCall> where M: claw_rpc::RpcMethod
+pub fn claw_rpc::RpcClient::call_payload(&self, address: &claw_rpc::RpcAddress) -> claw_rpc::RpcResult<(claw_rpc::RpcPayloadWriter, claw_rpc::RpcPayloadReader)>
+pub fn claw_rpc::RpcClient::multicast<T, Mode>(&self, addresses: &[claw_rpc::RpcAddress], input: <Mode as claw_rpc::RpcInputMode<T>>::ClientInput) -> claw_rpc::RpcResult<alloc::vec::Vec<claw_rpc::RpcMulticastBranch>> where T: claw_rpc::RpcMessage, Mode: claw_rpc::RpcInputMode<T>
+pub fn claw_rpc::RpcClient::multicast_payload(&self, addresses: &[claw_rpc::RpcAddress]) -> claw_rpc::RpcResult<(claw_rpc::RpcPayloadWriter, alloc::vec::Vec<claw_rpc::RpcMulticastBranch>)>
+pub struct claw_rpc::RpcContext
+impl claw_rpc::RpcContext
+pub fn claw_rpc::RpcContext::call_id(&self) -> claw_rpc::RpcCallId
+pub fn claw_rpc::RpcContext::caller_endpoint_id(&self) -> core::option::Option<claw_rpc::RpcEndpointId>
+pub fn claw_rpc::RpcContext::endpoint_id(&self) -> claw_rpc::RpcEndpointId
+pub fn claw_rpc::RpcContext::parent_call_id(&self) -> core::option::Option<claw_rpc::RpcCallId>
+pub fn claw_rpc::RpcContext::root_call_id(&self) -> claw_rpc::RpcCallId
+impl claw_rpc::RpcContext
+pub fn claw_rpc::RpcContext::client(&self) -> &claw_rpc::RpcClient
+pub struct claw_rpc::RpcEndpointId
+impl claw_rpc::RpcEndpointId
+pub fn claw_rpc::RpcEndpointId::value(&self) -> u64
+pub struct claw_rpc::RpcFrame<T>
+impl<T> claw_rpc::RpcFrame<T> where T: claw_rpc::RpcMessage
+pub fn claw_rpc::RpcFrame<T>::view(&self) -> claw_rpc::RpcResult<&T>
+impl<T> core::fmt::Debug for claw_rpc::RpcFrame<T> where T: claw_rpc::RpcMessage + core::fmt::Debug
+pub fn claw_rpc::RpcFrame<T>::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_rpc::RpcGroup(_)
+impl core::convert::AsRef<str> for claw_rpc::RpcGroup
+pub fn claw_rpc::RpcGroup::as_ref(&self) -> &str
+impl core::convert::TryFrom<&str> for claw_rpc::RpcGroup
+pub type claw_rpc::RpcGroup::Error = claw_rpc::RpcGroupError
+pub fn claw_rpc::RpcGroup::try_from(value: &str) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Display for claw_rpc::RpcGroup
+pub fn claw_rpc::RpcGroup::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_rpc::RpcLaneStorage<const N: usize, const M: usize, const Q: usize>
+impl<const N: usize, const M: usize, const Q: usize> claw_rpc::RpcLaneStorage<N, M, Q>
+pub const fn claw_rpc::RpcLaneStorage<N, M, Q>::new() -> Self
+impl<const N: usize, const M: usize, const Q: usize> core::default::Default for claw_rpc::RpcLaneStorage<N, M, Q>
+pub fn claw_rpc::RpcLaneStorage<N, M, Q>::default() -> Self
+pub struct claw_rpc::RpcMulticastBranch
+impl claw_rpc::RpcMulticastBranch
+pub fn claw_rpc::RpcMulticastBranch::address(&self) -> &claw_rpc::RpcAddress
+pub fn claw_rpc::RpcMulticastBranch::into_reader(self) -> claw_rpc::RpcPayloadReader
+pub fn claw_rpc::RpcMulticastBranch::reader_mut(&mut self) -> &mut claw_rpc::RpcPayloadReader
+impl core::fmt::Debug for claw_rpc::RpcMulticastBranch
+pub fn claw_rpc::RpcMulticastBranch::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_rpc::RpcPayloadFrame
+impl core::convert::AsRef<[u8]> for claw_rpc::RpcPayloadFrame
+pub fn claw_rpc::RpcPayloadFrame::as_ref(&self) -> &[u8]
+impl core::fmt::Debug for claw_rpc::RpcPayloadFrame
+pub fn claw_rpc::RpcPayloadFrame::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_rpc::RpcPayloadReader
+impl claw_rpc::RpcPayloadReader
+pub async fn claw_rpc::RpcPayloadReader::read(&mut self) -> claw_rpc::RpcResult<core::option::Option<core::result::Result<claw_rpc::RpcPayloadFrame, claw_rpc::RpcPayloadFrame>>>
+impl core::fmt::Debug for claw_rpc::RpcPayloadReader
+pub fn claw_rpc::RpcPayloadReader::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for claw_rpc::RpcPayloadReader
+pub fn claw_rpc::RpcPayloadReader::drop(&mut self)
+pub struct claw_rpc::RpcPayloadWriteFrame<'a>
+impl claw_rpc::RpcPayloadWriteFrame<'_>
+pub fn claw_rpc::RpcPayloadWriteFrame<'_>::commit(self, written: usize) -> claw_rpc::RpcResult<()>
+impl core::convert::AsMut<[u8]> for claw_rpc::RpcPayloadWriteFrame<'_>
+pub fn claw_rpc::RpcPayloadWriteFrame<'_>::as_mut(&mut self) -> &mut [u8]
+impl core::fmt::Debug for claw_rpc::RpcPayloadWriteFrame<'_>
+pub fn claw_rpc::RpcPayloadWriteFrame<'_>::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_rpc::RpcPayloadWriter
+impl claw_rpc::RpcPayloadWriter
+pub async fn claw_rpc::RpcPayloadWriter::close(&mut self) -> claw_rpc::RpcResult<()>
+pub async fn claw_rpc::RpcPayloadWriter::reserve(&mut self) -> claw_rpc::RpcResult<claw_rpc::RpcPayloadWriteFrame<'_>>
+pub async fn claw_rpc::RpcPayloadWriter::write(&mut self, bytes: &[u8]) -> claw_rpc::RpcResult<usize>
+pub async fn claw_rpc::RpcPayloadWriter::write_all(&mut self, bytes: &[u8]) -> claw_rpc::RpcResult<()>
+impl core::fmt::Debug for claw_rpc::RpcPayloadWriter
+pub fn claw_rpc::RpcPayloadWriter::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for claw_rpc::RpcPayloadWriter
+pub fn claw_rpc::RpcPayloadWriter::drop(&mut self)
+pub struct claw_rpc::RpcRegistration
+pub struct claw_rpc::RpcRegistry<const N: usize, const M: usize, const Q: usize>
+impl<const N: usize, const M: usize, const Q: usize> claw_rpc::RpcRegistry<N, M, Q>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::client(&self) -> claw_rpc::RpcClient
+pub fn claw_rpc::RpcRegistry<N, M, Q>::groups(&self) -> alloc::vec::Vec<claw_rpc::RpcGroup>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::new(lanes: &'static claw_rpc::RpcLaneStorage<N, M, Q>) -> Self
+pub fn claw_rpc::RpcRegistry<N, M, Q>::register<Method, H>(&self, handler: H) -> claw_rpc::RpcResult<claw_rpc::RpcRegistration> where Method: claw_rpc::RpcMethod, H: claw_rpc::RpcHandler<Method> + 'static
+pub fn claw_rpc::RpcRegistry<N, M, Q>::rpcs(&self, group: &claw_rpc::RpcGroup) -> alloc::vec::Vec<claw_rpc::RpcAddress>
+pub fn claw_rpc::RpcRegistry<N, M, Q>::unregister(&self, registration: &claw_rpc::RpcRegistration) -> claw_rpc::RpcResult<()>
+pub struct claw_rpc::RpcStream<T>
+impl<T> claw_rpc::RpcStream<T>
+pub fn claw_rpc::RpcStream<T>::new<S>(stream: S) -> Self where S: futures_core::stream::Stream<Item = claw_rpc::RpcResult<T>> + 'static
+pub async fn claw_rpc::RpcStream<T>::next(&mut self) -> core::option::Option<claw_rpc::RpcResult<T>>
+impl<T> core::marker::Unpin for claw_rpc::RpcStream<T>
+impl<T> futures_core::stream::Stream for claw_rpc::RpcStream<T>
+pub type claw_rpc::RpcStream<T>::Item = core::result::Result<T, claw_rpc::RpcError>
+pub fn claw_rpc::RpcStream<T>::poll_next(self: core::pin::Pin<&mut Self>, context: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<core::option::Option<Self::Item>>
+pub struct claw_rpc::RpcUnaryCall<T, E>
+impl<T, E> core::future::future::Future for claw_rpc::RpcUnaryCall<T, E> where T: claw_rpc::RpcMessage, E: claw_rpc::RpcMessage
+pub type claw_rpc::RpcUnaryCall<T, E>::Output = core::result::Result<core::result::Result<claw_rpc::RpcFrame<T>, claw_rpc::RpcFrame<E>>, claw_rpc::RpcError>
+pub fn claw_rpc::RpcUnaryCall<T, E>::poll(self: core::pin::Pin<&mut Self>, context: &mut core::task::wake::Context<'_>) -> core::task::poll::Poll<Self::Output>
+impl<T, E> core::marker::Unpin for claw_rpc::RpcUnaryCall<T, E>
+pub struct claw_rpc::Streaming
+impl<T, E> claw_rpc::RpcOutputMode<T, E> for claw_rpc::Streaming where T: claw_rpc::RpcMessage, E: claw_rpc::RpcMessage
+pub type claw_rpc::Streaming::ClientCall = claw_rpc::RpcStream<core::result::Result<claw_rpc::RpcFrame<T>, claw_rpc::RpcFrame<E>>>
+pub type claw_rpc::Streaming::HandlerOutput = claw_rpc::RpcStream<core::result::Result<T, E>>
+impl<T> claw_rpc::RpcInputMode<T> for claw_rpc::Streaming where T: claw_rpc::RpcMessage
+pub type claw_rpc::Streaming::ClientInput = claw_rpc::RpcStream<T>
+pub type claw_rpc::Streaming::HandlerInput = claw_rpc::RpcStream<claw_rpc::RpcFrame<T>>
+pub struct claw_rpc::Unary
+impl<T, E> claw_rpc::RpcOutputMode<T, E> for claw_rpc::Unary where T: claw_rpc::RpcMessage, E: claw_rpc::RpcMessage
+pub type claw_rpc::Unary::ClientCall = claw_rpc::RpcUnaryCall<T, E>
+pub type claw_rpc::Unary::HandlerOutput = core::result::Result<T, E>
+impl<T> claw_rpc::RpcInputMode<T> for claw_rpc::Unary where T: claw_rpc::RpcMessage
+pub type claw_rpc::Unary::ClientInput = T
+pub type claw_rpc::Unary::HandlerInput = claw_rpc::RpcFrame<T>
+pub trait claw_rpc::RpcHandler<M> where M: claw_rpc::RpcMethod
+pub fn claw_rpc::RpcHandler::call<'a>(&'a self, context: claw_rpc::RpcContext, input: claw_rpc::RpcHandlerInput<M>) -> claw_rpc::RpcHandlerFuture<'a, claw_rpc::RpcHandlerOutput<M>>
+impl<M, H, Fut> claw_rpc::RpcHandler<M> for H where M: claw_rpc::RpcMethod, H: core::ops::function::Fn(claw_rpc::RpcContext, claw_rpc::RpcHandlerInput<M>) -> Fut, Fut: core::future::future::Future<Output = claw_rpc::RpcResult<claw_rpc::RpcHandlerOutput<M>>> + 'static
+pub fn H::call<'a>(&'a self, context: claw_rpc::RpcContext, input: claw_rpc::RpcHandlerInput<M>) -> claw_rpc::RpcHandlerFuture<'a, claw_rpc::RpcHandlerOutput<M>>
+pub trait claw_rpc::RpcInputMode<T> where T: claw_rpc::RpcMessage: claw_rpc::typed::private::Sealed + claw_rpc::typed::private::InputMode<T, Self::ClientInput, Self::HandlerInput> + 'static
+pub type claw_rpc::RpcInputMode::ClientInput
+pub type claw_rpc::RpcInputMode::HandlerInput
+impl<T> claw_rpc::RpcInputMode<T> for claw_rpc::Streaming where T: claw_rpc::RpcMessage
+pub type claw_rpc::Streaming::ClientInput = claw_rpc::RpcStream<T>
+pub type claw_rpc::Streaming::HandlerInput = claw_rpc::RpcStream<claw_rpc::RpcFrame<T>>
+impl<T> claw_rpc::RpcInputMode<T> for claw_rpc::Unary where T: claw_rpc::RpcMessage
+pub type claw_rpc::Unary::ClientInput = T
+pub type claw_rpc::Unary::HandlerInput = claw_rpc::RpcFrame<T>
+pub trait claw_rpc::RpcMessage: zerocopy::TryFromBytes + zerocopy::IntoBytes + zerocopy::KnownLayout + zerocopy::Immutable + 'static
+impl<T> claw_rpc::RpcMessage for T where T: zerocopy::TryFromBytes + zerocopy::IntoBytes + zerocopy::KnownLayout + zerocopy::Immutable + 'static
+pub trait claw_rpc::RpcMethod: 'static
+pub type claw_rpc::RpcMethod::Error: claw_rpc::RpcMessage
+pub type claw_rpc::RpcMethod::Input: claw_rpc::RpcInputMode<Self::Request>
+pub type claw_rpc::RpcMethod::Output: claw_rpc::RpcOutputMode<Self::Response, Self::Error>
+pub type claw_rpc::RpcMethod::Request: claw_rpc::RpcMessage
+pub type claw_rpc::RpcMethod::Response: claw_rpc::RpcMessage
+pub const claw_rpc::RpcMethod::ADDRESS: &'static str
+pub trait claw_rpc::RpcOutputMode<T, E> where T: claw_rpc::RpcMessage, E: claw_rpc::RpcMessage: claw_rpc::typed::private::Sealed + claw_rpc::typed::private::OutputMode<T, E, Self::HandlerOutput, Self::ClientCall>
+pub type claw_rpc::RpcOutputMode::ClientCall
+pub type claw_rpc::RpcOutputMode::HandlerOutput
+impl<T, E> claw_rpc::RpcOutputMode<T, E> for claw_rpc::Streaming where T: claw_rpc::RpcMessage, E: claw_rpc::RpcMessage
+pub type claw_rpc::Streaming::ClientCall = claw_rpc::RpcStream<core::result::Result<claw_rpc::RpcFrame<T>, claw_rpc::RpcFrame<E>>>
+pub type claw_rpc::Streaming::HandlerOutput = claw_rpc::RpcStream<core::result::Result<T, E>>
+impl<T, E> claw_rpc::RpcOutputMode<T, E> for claw_rpc::Unary where T: claw_rpc::RpcMessage, E: claw_rpc::RpcMessage
+pub type claw_rpc::Unary::ClientCall = claw_rpc::RpcUnaryCall<T, E>
+pub type claw_rpc::Unary::HandlerOutput = core::result::Result<T, E>
+pub type claw_rpc::RpcHandlerFuture<'a, T> = core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = claw_rpc::RpcResult<T>> + 'a)>>
+pub type claw_rpc::RpcHandlerInput<M> = <<M as claw_rpc::RpcMethod>::Input as claw_rpc::RpcInputMode<<M as claw_rpc::RpcMethod>::Request>>::HandlerInput
+pub type claw_rpc::RpcHandlerOutput<M> = <<M as claw_rpc::RpcMethod>::Output as claw_rpc::RpcOutputMode<<M as claw_rpc::RpcMethod>::Response, <M as claw_rpc::RpcMethod>::Error>>::HandlerOutput
+pub type claw_rpc::RpcResult<T> = core::result::Result<T, claw_rpc::RpcError>

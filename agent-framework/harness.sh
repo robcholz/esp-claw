@@ -18,6 +18,9 @@ feature_packages=(
     claw-api
     claw-core
     claw-event-router
+    claw-router
+    claw-rpc
+    claw-workflow
     claw-persistence
     claw-context
     claw-interface

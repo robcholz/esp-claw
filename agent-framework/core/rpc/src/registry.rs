@@ -47,7 +47,8 @@ pub(crate) trait ErasedRpcHandler {
 ///
 /// Components create endpoints through their registration context; callers do
 /// not need access to the erased handler or wire descriptor stored inside.
-pub(crate) struct RpcEndpoint<const M: usize> {
+#[doc(hidden)]
+pub struct RpcEndpoint<const M: usize> {
     address: RpcAddress,
     handler: Rc<dyn ErasedRpcHandler>,
     descriptor: RpcMethodDescriptor,
@@ -98,7 +99,8 @@ pub struct RpcRegistry<const N: usize, const M: usize, const Q: usize> {
 /// `M` remains part of the interface so typed endpoint frames are checked at
 /// compile time. The concrete registry's lane count `N` and waiter capacity
 /// `Q` do not propagate into components.
-pub(crate) trait RpcRegistryApi<const M: usize> {
+#[doc(hidden)]
+pub trait RpcRegistryApi<const M: usize> {
     /// Creates an external client for this registry.
     fn client(&self) -> RpcClient;
 
@@ -124,7 +126,12 @@ pub(crate) trait RpcRegistryApi<const M: usize> {
 }
 
 impl<const M: usize> dyn RpcRegistryApi<M> + '_ {
-    pub(crate) fn register_rpc<Method, H>(&self, handler: H) -> RpcResult<RpcRegistration>
+    /// Registers a typed RPC while preserving compile-time frame-size checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an RPC error when the method cannot be registered.
+    pub fn register_rpc<Method, H>(&self, handler: H) -> RpcResult<RpcRegistration>
     where
         Method: RpcMethod,
         H: RpcHandler<Method> + 'static,
@@ -219,7 +226,7 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistry<N, M, Q> {
     /// A Method whose fixed-layout message exceeds `M` does not compile:
     ///
     /// ```compile_fail
-    /// use claw_event_router::rpc::{
+    /// use claw_rpc::{
     ///     RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, Unary,
     /// };
     /// use static_cell::ConstStaticCell;
@@ -241,14 +248,14 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistry<N, M, Q> {
     /// let _ = registry.register::<TooLargeError, _>(
     ///     |_context, _request: RpcFrame<[u8; 1]>| async move { Ok(Ok([0])) },
     /// )?;
-    /// # Ok::<(), claw_event_router::rpc::RpcError>(())
+    /// # Ok::<(), claw_rpc::RpcError>(())
     /// ```
     ///
     /// A Method whose message requires stricter alignment than the lane frame
     /// also does not compile:
     ///
     /// ```compile_fail
-    /// use claw_event_router::rpc::{
+    /// use claw_rpc::{
     ///     RpcFrame, RpcLaneStorage, RpcMethod, RpcRegistry, Unary,
     /// };
     /// use static_cell::ConstStaticCell;
@@ -275,7 +282,7 @@ impl<const N: usize, const M: usize, const Q: usize> RpcRegistry<N, M, Q> {
     /// let _ = registry.register::<InvalidAlignment, _>(
     ///     |_context, _request: RpcFrame<[u8; 1]>| async move { Ok(Ok([0])) },
     /// )?;
-    /// # Ok::<(), claw_event_router::rpc::RpcError>(())
+    /// # Ok::<(), claw_rpc::RpcError>(())
     /// ```
     ///
     /// # Errors
@@ -902,7 +909,7 @@ mod tests {
     use futures_util::stream;
 
     use super::*;
-    use crate::rpc::{RpcFrame, RpcLaneStorage, RpcMethod, RpcStream, Streaming, Unary};
+    use crate::{RpcFrame, RpcLaneStorage, RpcMethod, RpcStream, Streaming, Unary};
 
     struct MulticastUnaryA;
 

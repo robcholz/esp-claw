@@ -1,18 +1,148 @@
-//! Event Router foundations.
-//!
-//! RPC, workflow, event, and component runtime foundations.
-//!
-//! The implemented [`rpc`] module provides one task-local typed registry with
-//! both compile-time Method calls and runtime-addressed writer/reader calls.
-//! Future workflow and runtime layers remain separate modules inside this crate
-//! until they require an independently reusable dependency boundary.
+//! Event Router composition of Component routing and Workflow execution.
 
 #![no_std]
 
 extern crate alloc;
 
-pub mod component;
-pub mod event;
-pub mod event_router;
-pub mod rpc;
-pub mod workflow;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
+
+use claw_rpc::RpcLaneStorage;
+use claw_workflow::{WorkflowRuntime, WorkflowRuntimeView};
+
+pub use claw_router::{
+    CleanupError, Component, ComponentCleanupFailure, ComponentError, ComponentFuture, ComponentId,
+    ComponentResult, LoadError, RegisterContext, Router, RouterError, RunContext, UnloadError,
+    UnregisterContext,
+};
+pub use claw_workflow::{WorkflowDefinition, WorkflowInfo};
+
+/// Event routing composition of a [`Router`] and its internal Workflow Runtime.
+///
+/// Construction loads the Workflow Runtime as the first Component, which
+/// installs the unique `internal.emit` endpoint. Additional Components use the
+/// same lifecycle and cooperative polling model as the underlying Router.
+pub struct EventRouter<const N: usize, const M: usize, const Q: usize> {
+    router: Router<N, M, Q>,
+    workflow: WorkflowRuntimeView,
+}
+
+impl<const N: usize, const M: usize, const Q: usize> EventRouter<N, M, Q> {
+    /// Creates an Event Router with its mandatory Workflow Runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the internal Workflow Runtime cannot be loaded.
+    pub fn new(lanes: &'static RpcLaneStorage<N, M, Q>) -> Result<Self, LoadError> {
+        let mut router = Router::new(lanes);
+        let workflow_runtime = WorkflowRuntime::new();
+        let workflow = workflow_runtime.view();
+        router.load(Box::new(workflow_runtime))?;
+        Ok(Self { router, workflow })
+    }
+
+    /// Returns an immutable snapshot of Workflow definitions and execution state.
+    #[must_use]
+    pub fn workflow_info(&self) -> WorkflowInfo {
+        self.workflow.info()
+    }
+
+    /// Returns a snapshot of loaded Workflow definitions in load order.
+    #[must_use]
+    pub fn workflow_definitions(&self) -> Vec<WorkflowDefinition> {
+        self.workflow.definitions()
+    }
+
+    /// Registers and loads one additional Component.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same lifecycle failures as [`Router::load`].
+    pub fn load(&mut self, component: Box<dyn Component<M>>) -> Result<ComponentId, LoadError> {
+        self.router.load(component)
+    }
+
+    /// Cancels, unregisters, and removes one additional Component.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same lifecycle failures as [`Router::unload`].
+    pub fn unload(&mut self, id: ComponentId) -> Result<(), UnloadError> {
+        self.router.unload(id)
+    }
+}
+
+impl<const N: usize, const M: usize, const Q: usize> Future for EventRouter<N, M, Q> {
+    type Output = Result<(), RouterError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().router).poll(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    #![allow(missing_docs)]
+
+    use alloc::boxed::Box;
+    use alloc::rc::Rc;
+    use core::cell::Cell;
+    use core::future::pending;
+
+    use super::{
+        Component, ComponentFuture, ComponentResult, EventRouter, RegisterContext, RunContext,
+        UnregisterContext,
+    };
+    use claw_rpc::RpcLaneStorage;
+
+    const FRAME_SIZE: usize = 64;
+
+    struct PendingComponent {
+        registered: Rc<Cell<bool>>,
+    }
+
+    impl Component<FRAME_SIZE> for PendingComponent {
+        fn register(
+            &mut self,
+            _context: &mut RegisterContext<'_, FRAME_SIZE>,
+        ) -> ComponentResult<()> {
+            self.registered.set(true);
+            Ok(())
+        }
+
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
+            Box::pin(pending())
+        }
+
+        fn unregister(&mut self, _context: &mut UnregisterContext<'_>) -> ComponentResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn event_router_composes_router_and_workflow_runtime() {
+        let lanes = Box::leak(Box::new(RpcLaneStorage::<4, FRAME_SIZE, 4>::new()));
+        let mut event_router = EventRouter::new(lanes).expect("create Event Router");
+        let registered = Rc::new(Cell::new(false));
+
+        assert!(event_router.workflow_definitions().is_empty());
+        let workflow = event_router.workflow_info();
+        assert_eq!(workflow.completed_count, 0);
+        assert_eq!(workflow.failed_count, 0);
+        assert_eq!(workflow.cancelled_count, 0);
+        assert!(workflow.last_failure.is_none());
+
+        let component = event_router
+            .load(Box::new(PendingComponent {
+                registered: Rc::clone(&registered),
+            }))
+            .expect("load application Component");
+
+        assert_eq!(component.value(), 2);
+        assert!(registered.get());
+    }
+}

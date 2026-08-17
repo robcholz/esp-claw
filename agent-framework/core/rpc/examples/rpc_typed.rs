@@ -1,6 +1,6 @@
 //! Category: typed RPC calls and request/response cardinality.
 
-use claw_event_router::rpc::{
+use claw_rpc::{
     RpcContext, RpcError, RpcFrame, RpcHandler, RpcHandlerFuture, RpcHandlerInput,
     RpcHandlerOutput, RpcLaneStorage, RpcMethod, RpcRegistry, RpcResult, RpcStream, Streaming,
     Unary,

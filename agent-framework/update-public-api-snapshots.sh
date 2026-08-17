@@ -18,6 +18,9 @@ crates=(
     claw-context
     claw-core
     claw-event-router
+    claw-router
+    claw-rpc
+    claw-workflow
     claw-interface
     claw-log
     claw-memory
@@ -31,9 +34,11 @@ crates=(
 
 for crate in "${crates[@]}"; do
     manifest="crates/${crate}/Cargo.toml"
-    if [[ "$crate" == "claw-event-router" ]]; then
-        manifest="core/event-router/Cargo.toml"
-    fi
+    case "$crate" in
+        claw-event-router|claw-router|claw-rpc|claw-workflow)
+            manifest="core/${crate#claw-}/Cargo.toml"
+            ;;
+    esac
     echo "updating public API snapshot: ${crate}"
     cargo public-api --manifest-path "${manifest}" --color never -sss \
         >"snapshots/${crate}.txt"

@@ -12,6 +12,10 @@
 //! [`RpcClient::multicast_payload`] and [`RpcClient::multicast`] reuse the same
 //! writer while returning one independent [`RpcMulticastBranch`] per target.
 
+#![no_std]
+
+extern crate alloc;
+
 mod address;
 mod context;
 mod frame;
@@ -28,8 +32,9 @@ pub use payload::{
     RpcMulticastBranch, RpcPayloadFrame, RpcPayloadReader, RpcPayloadWriteFrame, RpcPayloadWriter,
 };
 pub(crate) use registry::RpcDirection;
-pub(crate) use registry::RpcRegistryApi;
 pub use registry::{RpcClient, RpcError, RpcRegistration, RpcRegistry, RpcResult};
+#[doc(hidden)]
+pub use registry::{RpcEndpoint, RpcRegistryApi};
 pub use typed::{
     RpcHandler, RpcHandlerFuture, RpcHandlerInput, RpcHandlerOutput, RpcInputMode, RpcMessage,
     RpcMethod, RpcOutputMode, RpcStream, RpcUnaryCall, Streaming, Unary,

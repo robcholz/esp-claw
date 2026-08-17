@@ -1,0 +1,116 @@
+pub mod claw_workflow
+#[non_exhaustive] pub enum claw_workflow::EmitError
+pub claw_workflow::EmitError::Encoding(claw_workflow::EmitRejection)
+pub claw_workflow::EmitError::InvalidEventId(claw_workflow::EventIdError)
+pub claw_workflow::EmitError::Rejected(claw_workflow::EmitRejection)
+pub claw_workflow::EmitError::Rpc(claw_rpc::registry::RpcError)
+#[non_exhaustive] pub enum claw_workflow::EmitRejection
+pub claw_workflow::EmitRejection::DownstreamUnavailable
+pub claw_workflow::EmitRejection::EventIdTooLong
+pub claw_workflow::EmitRejection::InvalidCardinality
+pub claw_workflow::EmitRejection::InvalidEventId
+pub claw_workflow::EmitRejection::InvalidHeader
+pub claw_workflow::EmitRejection::InvalidMessageSize
+pub claw_workflow::EmitRejection::InvalidPayloadFrame
+pub claw_workflow::EmitRejection::InvalidUnaryMessageCount
+pub claw_workflow::EmitRejection::TruncatedPayload
+pub claw_workflow::EmitRejection::Unknown
+#[non_exhaustive] pub enum claw_workflow::EventIdError
+pub claw_workflow::EventIdError::Empty
+pub claw_workflow::EventIdError::InvalidCharacter
+pub claw_workflow::EventIdError::InvalidCharacter::character: char
+pub claw_workflow::EventIdError::InvalidCharacter::index: usize
+#[non_exhaustive] pub enum claw_workflow::RuleError
+pub claw_workflow::RuleError::Empty
+pub claw_workflow::RuleError::InvalidCharacter
+pub claw_workflow::RuleError::InvalidCharacter::character: char
+pub claw_workflow::RuleError::InvalidCharacter::index: usize
+#[non_exhaustive] pub enum claw_workflow::WorkflowDefinitionError
+pub claw_workflow::WorkflowDefinitionError::EmptySteps
+#[non_exhaustive] pub enum claw_workflow::WorkflowExecutionError
+pub claw_workflow::WorkflowExecutionError::IngressCancelled
+pub claw_workflow::WorkflowExecutionError::InputFrameSizeMismatch
+pub claw_workflow::WorkflowExecutionError::InputFrameSizeMismatch::from_step: usize
+pub claw_workflow::WorkflowExecutionError::InputFrameSizeMismatch::request_size: usize
+pub claw_workflow::WorkflowExecutionError::InputFrameSizeMismatch::response_size: usize
+pub claw_workflow::WorkflowExecutionError::InputFrameSizeMismatch::to_step: usize
+pub claw_workflow::WorkflowExecutionError::Method
+pub claw_workflow::WorkflowExecutionError::Method::step: usize
+pub claw_workflow::WorkflowExecutionError::Rpc
+pub claw_workflow::WorkflowExecutionError::Rpc::source: claw_rpc::registry::RpcError
+pub claw_workflow::WorkflowExecutionError::Rpc::step: usize
+#[non_exhaustive] pub enum claw_workflow::WorkflowIdError
+pub claw_workflow::WorkflowIdError::Empty
+pub claw_workflow::WorkflowIdError::InvalidCharacter
+pub claw_workflow::WorkflowIdError::InvalidCharacter::character: char
+pub claw_workflow::WorkflowIdError::InvalidCharacter::index: usize
+#[non_exhaustive] pub enum claw_workflow::WorkflowLoadError
+pub claw_workflow::WorkflowLoadError::DuplicateId(claw_workflow::WorkflowId)
+#[non_exhaustive] pub enum claw_workflow::WorkflowUnloadError
+pub claw_workflow::WorkflowUnloadError::NotFound(claw_workflow::WorkflowId)
+pub struct claw_workflow::EventEmitter<const M: usize>
+impl<const M: usize> claw_workflow::EventEmitter<M>
+pub async fn claw_workflow::EventEmitter<M>::emit<E>(&self, input: <<E as claw_workflow::Event>::Input as claw_rpc::typed::RpcInputMode<<E as claw_workflow::Event>::Message>>::ClientInput) -> core::result::Result<(), claw_workflow::EmitError> where E: claw_workflow::Event
+pub const fn claw_workflow::EventEmitter<M>::new(rpc: claw_rpc::registry::RpcClient) -> Self
+pub struct claw_workflow::EventId(_)
+impl claw_workflow::EventId
+pub fn claw_workflow::EventId::as_str(&self) -> &str
+impl core::convert::AsRef<str> for claw_workflow::EventId
+pub fn claw_workflow::EventId::as_ref(&self) -> &str
+impl core::convert::TryFrom<&str> for claw_workflow::EventId
+pub type claw_workflow::EventId::Error = claw_workflow::EventIdError
+pub fn claw_workflow::EventId::try_from(value: &str) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<alloc::string::String> for claw_workflow::EventId
+pub type claw_workflow::EventId::Error = claw_workflow::EventIdError
+pub fn claw_workflow::EventId::try_from(value: alloc::string::String) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Display for claw_workflow::EventId
+pub fn claw_workflow::EventId::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_workflow::Rule(_)
+impl claw_workflow::Rule
+pub fn claw_workflow::Rule::as_str(&self) -> &str
+pub fn claw_workflow::Rule::matches(&self, event_id: &claw_workflow::EventId) -> bool
+impl core::convert::AsRef<str> for claw_workflow::Rule
+pub fn claw_workflow::Rule::as_ref(&self) -> &str
+impl core::convert::TryFrom<&str> for claw_workflow::Rule
+pub type claw_workflow::Rule::Error = claw_workflow::RuleError
+pub fn claw_workflow::Rule::try_from(value: &str) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<alloc::string::String> for claw_workflow::Rule
+pub type claw_workflow::Rule::Error = claw_workflow::RuleError
+pub fn claw_workflow::Rule::try_from(value: alloc::string::String) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Display for claw_workflow::Rule
+pub fn claw_workflow::Rule::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_workflow::WorkflowDefinition
+impl claw_workflow::WorkflowDefinition
+pub const fn claw_workflow::WorkflowDefinition::event(&self) -> &claw_workflow::Rule
+pub const fn claw_workflow::WorkflowDefinition::id(&self) -> &claw_workflow::WorkflowId
+pub fn claw_workflow::WorkflowDefinition::new(id: claw_workflow::WorkflowId, event: claw_workflow::Rule, steps: alloc::vec::Vec<claw_rpc::address::RpcAddress>) -> core::result::Result<Self, claw_workflow::WorkflowDefinitionError>
+pub fn claw_workflow::WorkflowDefinition::steps(&self) -> &[claw_rpc::address::RpcAddress]
+pub struct claw_workflow::WorkflowFailure
+impl claw_workflow::WorkflowFailure
+pub const fn claw_workflow::WorkflowFailure::error(&self) -> &claw_workflow::WorkflowExecutionError
+pub const fn claw_workflow::WorkflowFailure::workflow_id(&self) -> &claw_workflow::WorkflowId
+pub struct claw_workflow::WorkflowId(_)
+impl claw_workflow::WorkflowId
+pub fn claw_workflow::WorkflowId::as_str(&self) -> &str
+impl core::convert::AsRef<str> for claw_workflow::WorkflowId
+pub fn claw_workflow::WorkflowId::as_ref(&self) -> &str
+impl core::convert::TryFrom<&str> for claw_workflow::WorkflowId
+pub type claw_workflow::WorkflowId::Error = claw_workflow::WorkflowIdError
+pub fn claw_workflow::WorkflowId::try_from(value: &str) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<alloc::string::String> for claw_workflow::WorkflowId
+pub type claw_workflow::WorkflowId::Error = claw_workflow::WorkflowIdError
+pub fn claw_workflow::WorkflowId::try_from(value: alloc::string::String) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Display for claw_workflow::WorkflowId
+pub fn claw_workflow::WorkflowId::fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct claw_workflow::WorkflowInfo
+pub claw_workflow::WorkflowInfo::cancelled_count: usize
+pub claw_workflow::WorkflowInfo::completed_count: usize
+pub claw_workflow::WorkflowInfo::failed_count: usize
+pub claw_workflow::WorkflowInfo::last_failure: core::option::Option<claw_workflow::WorkflowFailure>
+pub trait claw_workflow::Event: 'static
+pub type claw_workflow::Event::Input: claw_workflow::EventInputMode<Self::Message>
+pub type claw_workflow::Event::Message: claw_rpc::typed::RpcMessage
+pub const claw_workflow::Event::ID: &'static str
+pub trait claw_workflow::EventInputMode<T> where T: claw_rpc::typed::RpcMessage: claw_rpc::typed::RpcInputMode<T> + claw_workflow::event::private::InputMode<T>
+impl<T> claw_workflow::EventInputMode<T> for claw_rpc::typed::Streaming where T: claw_rpc::typed::RpcMessage
+impl<T> claw_workflow::EventInputMode<T> for claw_rpc::typed::Unary where T: claw_rpc::typed::RpcMessage
