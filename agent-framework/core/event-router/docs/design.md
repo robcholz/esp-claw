@@ -426,15 +426,15 @@ use core::{future::Future, pin::Pin};
 pub type ComponentFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), ComponentError>> + 'a>>;
 
-trait Component {
+trait Component<const M: usize> {
     fn register(
         &mut self,
-        ctx: &mut RegisterContext<'_>,
+        ctx: &mut RegisterContext<'_, M>,
     ) -> Result<(), ComponentError>;
 
     fn run<'a>(
         &'a mut self,
-        ctx: RunContext,
+        ctx: RunContext<M>,
     ) -> ComponentFuture<'a>;
 
     fn unregister(
@@ -673,6 +673,36 @@ WorkflowRuntime
 └── RPC step executor
 ```
 
+当前第一阶段实现使用已经验证过的 `WorkflowDefinition` 作为内存表示：
+
+```rust
+WorkflowDefinition {
+    id: WorkflowId,
+    event: Rule,
+    steps: Vec<RpcAddress>,
+}
+```
+
+`load()` / `unload()` 修改之后新 Event 使用的 definition 集合，并保持 load 顺序进行匹配；
+已经 running 的 execution 持有自己的 step snapshot，不会被 definition unload 中途改写。JSON
+解析、条件、循环和 workflow control RPC 尚未进入这一阶段。
+
+每个匹配结果的第一个 step 由一次 request-side multicast 启动。每个独立 response branch
+随后成为一个 running Workflow execution。`WorkflowRuntime::run()` 以 round-robin 方式每轮
+最多 poll 每个 execution 一次；execution 内部并发 poll 相邻 step 间的 response-to-request
+driver，因此 streaming step 不需要完整缓存，也不依赖 implicit executor：
+
+```text
+first branch response ──→ step 2 request
+step 2 response       ──→ step 3 request
+...
+last step response    ──→ drain until EOF
+```
+
+正常 EOF 记为 completed；transport error、Method error 或相邻 frame size 不匹配记为 failed。
+这些 fire-and-forget 结果由 Runtime 记录，不会终止 WorkflowRuntime，也不会返回给已经完成
+ownership transfer 的 EventEmitter。
+
 ---
 
 # 7. WorkflowRuntime 与 RpcRegistry 的关系
@@ -689,8 +719,8 @@ EventRouter
 
 ## WorkflowRuntime 注册到 RpcRegistry
 
-EventRouter 构造时，将 WorkflowRuntime 的统一 Event 入口以及其他对外 RPC 注册到
-RpcRegistry：
+WorkflowRuntime 作为 Component load 进 EventRouter 时，将统一 Event 入口以及其他对外 RPC
+注册到 RpcRegistry：
 
 ```text
 WorkflowRuntime
@@ -794,13 +824,13 @@ emitter
 
 `EventEmitter` 是唯一 `internal.emit` RPC 的 caller facade。它根据 `E::ID`、
 `E::Message` 和 `E::Input` 检查 typed input，然后将 Event ID 与 message wire bytes 编码成
-`InternalEmitFrame` stream：
+`InternalEmitFrame<M>` stream：
 
 ```text
 typed Event input
     ↓ EventEmitter
-Streaming<InternalEmitFrame>
-    ↓ RpcClient.call::<InternalEmit>()
+Streaming<InternalEmitFrame<M>>
+    ↓ RpcClient.call::<InternalEmit<M>>()
 internal.emit
 ```
 
@@ -812,7 +842,7 @@ EventEmitter，不能用来表示“交给 WorkflowRuntime 的 payload”。
 Unary Event 和 Streaming Event。inner cardinality 仍由具体 Event 类型决定：
 
 ```text
-InternalEmitFrame stream
+InternalEmitFrame<M> stream
 ├── header
 │   ├── Event ID
 │   ├── message wire/framing metadata
@@ -820,14 +850,15 @@ InternalEmitFrame stream
 └── opaque payload bytes
 ```
 
-一个 `internal.emit` RPC call 只承载一个 Event。当前 `InternalEmitFrame` 固定为 256 bytes，
-Event ID 上限为 96 bytes，每个 Payload frame 最多携带 244 bytes。它使用固定布局的 tagged
-frame：第一帧必须是 Header，后续帧必须是 Payload，request EOF 同时表示 Event input
-结束，不再额外发送 End frame。
+一个 `internal.emit` RPC call 只承载一个 Event。`InternalEmitFrame<M>` 的大小直接等于
+EventRouter 的 RPC frame capacity `M`；header 大小通过 `size_of::<InternalEmitHeader>()`
+计算，剩余的 `M - header size` bytes 同时作为 Event ID 与 Payload frame 的容量。它使用
+固定布局的 tagged frame：第一帧必须是 Header，后续帧必须是 Payload，request EOF 同时
+表示 Event input 结束，不再额外发送 End frame。
 
 ```text
 Header frame
-├── protocol version
+├── frame kind
 ├── inner input cardinality: Unary / Streaming
 ├── Event message wire size
 └── Event ID
@@ -839,23 +870,23 @@ Payload frame 0..N
 request EOF
 ```
 
-Frame header 使用明确字节序的整数；unused payload bytes 必须清零。Event ID 是有固定上限的
-ASCII dotted identifier，具体容量和 payload chunk 容量由命名常量集中定义，并在构造
-EventRouter 时静态保证整个 `InternalEmitFrame` 能放入 RPC lane。Event ID 只出现在 Header，
-不会在每个 payload frame 中重复。
+Frame header 直接使用 Rust enum 和 `usize`，它只在同一个 Rust runtime 内传递，不定义额外
+的跨平台 wire 类型。unused data bytes 必须清零。Event ID 是 ASCII dotted identifier，
+其上限与 payload chunk 容量都由 `M - size_of::<InternalEmitHeader>()` 自动得到。Event ID
+只出现在 Header，不会在每个 payload frame 中重复。
 
 EventEmitter 将连续的 `E::Message` wire bytes 分片到 Payload frame。单个 message 可以跨越
 多个 outer frame；WorkflowRuntime 根据 Header 中的 message wire size 机械恢复 inner frame
 边界，不解释 message 内容。Unary 必须最终得到恰好一个完整 message；Streaming 可以得到
-零个或多个完整 message。Header 缺失或重复、未知 protocol version、非法 Event ID、零长度
-message、非法 frame length、Unary 数量错误以及 EOF 时存在不完整 message，都通过
+零个或多个完整 message。Header 缺失或重复、非法 Event ID、零长度 message、非法 frame
+length、Unary 数量错误以及 EOF 时存在不完整 message，都通过
 `InternalEmit::Error = EmitErrorFrame` 返回。
 
 `InternalEmit` 使用 unary `()` 作为 ownership accepted 的完成信号：
 
 ```rust
-impl RpcMethod for InternalEmit {
-    type Request = InternalEmitFrame;
+impl<const M: usize> RpcMethod for InternalEmit<M> {
+    type Request = InternalEmitFrame<M>;
     type Response = ();
     type Error = EmitErrorFrame;
 
@@ -1537,7 +1568,7 @@ EventRouter 内部的 Component，负责管理和解释 Workflow JSON、只按 E
 
 ## EventEmitter
 
-`internal.emit` 的 typed caller facade。`emit::<E>(input)` 检查具体 Event 的 message 和 cardinality，并将 Event ID 与 opaque payload 编码到统一的 `InternalEmitFrame` stream。每一种 Event 不单独注册 RPC endpoint。
+`internal.emit` 的 typed caller facade。`EventEmitter<M>` 从 EventRouter 的 RPC frame capacity 继承 `M`；`emit::<E>(input)` 检查具体 Event 的 message 和 cardinality，并将 Event ID 与 opaque payload 编码到统一的 `InternalEmitFrame<M>` stream。每一种 Event 不单独注册 RPC endpoint。
 
 ## Adapter RPC
 

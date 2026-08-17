@@ -450,7 +450,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(poll_fn(move |_context| {
                 self.state
                     .polls
@@ -545,7 +545,7 @@ mod tests {
             })
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(pending())
         }
 
@@ -602,7 +602,7 @@ mod tests {
             })
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(pending())
         }
 
@@ -667,7 +667,7 @@ mod tests {
             })
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(pending())
         }
 
@@ -726,7 +726,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(pending())
         }
 
@@ -807,7 +807,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(poll_fn(|context| {
                 context.waker().wake_by_ref();
                 Poll::Pending
@@ -855,7 +855,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(async { Err(ComponentError::lifecycle(RunFailed)) })
         }
 
@@ -896,7 +896,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(async { Ok(()) })
         }
 
@@ -953,7 +953,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(async { Ok(()) })
         }
 
@@ -1016,7 +1016,7 @@ mod tests {
             })
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(pending())
         }
 
@@ -1042,7 +1042,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, context: RunContext<FRAME_SIZE>) -> ComponentFuture<'a> {
             Box::pin(async move {
                 let _outcome = context.rpc().call::<Increment>(Number(1))?.await?;
                 Ok(())

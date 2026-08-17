@@ -20,7 +20,7 @@ impl Component<256> for PassiveComponent {
         Ok(())
     }
 
-    fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+    fn run<'a>(&'a mut self, _context: RunContext<256>) -> ComponentFuture<'a> {
         Box::pin(pending())
     }
 

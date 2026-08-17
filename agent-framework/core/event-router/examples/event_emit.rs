@@ -77,7 +77,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             RpcAddress::try_from(BetaIngress::ADDRESS)?,
         ),
     ]);
-    registry.register::<InternalEmit, _>(move |context: RpcContext, frames| {
+    registry.register::<InternalEmit<256>, _>(move |context: RpcContext, frames| {
         let routes = Rc::clone(&routes);
         async move {
             let request = match InternalEmitRequest::accept(frames).await? {
@@ -101,7 +101,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     })?;
 
-    EventEmitter::new(registry.client())
+    EventEmitter::<256>::new(registry.client())
         .emit::<GatewayMessageReceived>([1, 2, 3, 4])
         .await?;
 

@@ -109,11 +109,11 @@ impl<'a, const M: usize> RegisterContext<'a, M> {
 }
 
 /// Context owned by a Component for the duration of [`Component::run`].
-pub struct RunContext {
+pub struct RunContext<const M: usize> {
     rpc: RpcClient,
 }
 
-impl RunContext {
+impl<const M: usize> RunContext<M> {
     pub(crate) fn new(rpc: RpcClient) -> Self {
         Self { rpc }
     }
@@ -126,7 +126,7 @@ impl RunContext {
 
     /// Returns a typed Event emitter backed by this Component's RPC client.
     #[must_use]
-    pub fn emitter(&self) -> EventEmitter {
+    pub fn emitter(&self) -> EventEmitter<M> {
         EventEmitter::new(self.rpc.clone())
     }
 }
@@ -167,7 +167,7 @@ pub trait Component<const M: usize> {
     /// be cancellation-safe: dropping the future must not leave borrowed or
     /// externally visible state inconsistent. The drop releases the mutable
     /// Component borrow before [`unregister`](Self::unregister) is called.
-    fn run<'a>(&'a mut self, context: RunContext) -> ComponentFuture<'a>;
+    fn run<'a>(&'a mut self, context: RunContext<M>) -> ComponentFuture<'a>;
 
     /// Performs synchronous teardown after the running future has ended or a
     /// partial [`register`](Self::register) operation has failed.
@@ -240,7 +240,7 @@ mod tests {
             })
         }
 
-        fn run<'a>(&'a mut self, context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, context: RunContext<256>) -> ComponentFuture<'a> {
             Box::pin(async move {
                 let response = context
                     .rpc()
@@ -305,7 +305,7 @@ mod tests {
             Ok(())
         }
 
-        fn run<'a>(&'a mut self, _context: RunContext) -> ComponentFuture<'a> {
+        fn run<'a>(&'a mut self, _context: RunContext<64>) -> ComponentFuture<'a> {
             Box::pin(pending())
         }
 
